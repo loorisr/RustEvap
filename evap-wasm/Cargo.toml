@@ -9,7 +9,7 @@ description = "Liaison WebAssembly du moteur EVAP R32 pour l'interface web"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-evap_r32 = { path = ".." }
+rustevap = { path = ".." }
 # Must match exactly the installed wasm-bindgen CLI version.
 wasm-bindgen = "=0.2.130"
 serde = { version = "1", features = ["derive"] }

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use evap_r32::evap::driver::{run_case, write_bt_res, write_evap_res, write_si_res};
+use rustevap::evap::driver::{run_case, write_bt_res, write_evap_res, write_si_res};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

@@ -15,14 +15,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "evap_r32"
-version = "0.1.0"
-
-[[package]]
 name = "evap_wasm"
 version = "0.1.0"
 dependencies = [
- "evap_r32",
+ "rustevap",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -57,6 +53,10 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "rustevap"
+version = "0.1.0"
 
 [[package]]
 name = "rustversion"

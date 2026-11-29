@@ -13,9 +13,9 @@
 use std::path::Path;
 use std::time::Instant;
 
-use evap_r32::evap::driver::run_case;
-use evap_r32::evap::geom::CoilGeometry;
-use evap_r32::evap::table::Table;
+use rustevap::evap::driver::run_case;
+use rustevap::evap::geom::CoilGeometry;
+use rustevap::evap::table::Table;
 
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(|a, b| a.partial_cmp(b).unwrap());

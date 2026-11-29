@@ -1,14 +1,14 @@
 //! JSON API of the simulator, independent of wasm-bindgen.
 
-use evap_r32::evap::air::rh_from_w;
-use evap_r32::evap::coil::{evaluate_x, AirInlet};
-use evap_r32::evap::core::{FastBalanceGuard, GroupModeGuard};
-use evap_r32::evap::driver::{
+use rustevap::evap::air::rh_from_w;
+use rustevap::evap::coil::{evaluate_x, AirInlet};
+use rustevap::evap::core::{FastBalanceGuard, GroupModeGuard};
+use rustevap::evap::driver::{
     run_from_coil, solve_mode2_pressures, solve_mode8, solve_mode_quality, OutTarget,
 };
-use evap_r32::evap::geom::{circuits_from_next, CoilGeometry};
-use evap_r32::evap::run::{solve_mode3, solve_mode3_robust, solve_mode6_with_coil, RunResult};
-use evap_r32::evap::table::Table;
+use rustevap::evap::geom::{circuits_from_next, CoilGeometry};
+use rustevap::evap::run::{solve_mode3, solve_mode3_robust, solve_mode6_with_coil, RunResult};
+use rustevap::evap::table::Table;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -819,7 +819,7 @@ pub fn simulate_req(req: &SimRequest) -> Result<SimResult, String> {
     }
 
     let m_air = req.air_flow_m3h / 3600.0 * 1.204;
-    let w_in = evap_r32::evap::air::w_from_rh(air.t, air.rh, p_air_kpa);
+    let w_in = rustevap::evap::air::w_from_rh(air.t, air.rh, p_air_kpa);
     let face = req.air_flow_m3h / 3600.0 / (geo.length * geo.height);
     let h_in = tb
         .pq_flash(run.p_in, req.x_in, tb.pc)
