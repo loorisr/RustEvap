@@ -12,6 +12,11 @@ use std::sync::OnceLock;
 fn snapshot() -> &'static HashMap<String, String> {
     static ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
     ENV.get_or_init(|| {
+        // `std::env::vars_os` panics on wasm32-unknown-unknown (no
+        // environment): the browser build runs without switches.
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            return HashMap::new();
+        }
         std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect()
