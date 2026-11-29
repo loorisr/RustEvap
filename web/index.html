@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RustEvap</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232a6fdb'/%3E%3Cg fill='%23fff'%3E%3Ccircle cx='10' cy='9' r='3'/%3E%3Ccircle cx='22' cy='14' r='3'/%3E%3Ccircle cx='10' cy='19' r='3'/%3E%3Ccircle cx='22' cy='24' r='3'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <div>
+      <h1>RustEvap</h1>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="coil" aria-controls="tab-coil" class="active">Coil</button>
+    <button role="tab" data-tab="point" aria-controls="tab-point">Point</button>
+    <button role="tab" data-tab="sweep" aria-controls="tab-sweep">Sweep</button>
+    <button role="tab" data-tab="tubes" aria-controls="tab-tubes">Tubes</button>
+  </nav>
+  <div id="engine" class="engine">Loading engine…</div>
+</header>
+
+<main>
+  <!-- ===================== COIL ===================== -->
+  <section id="tab-coil" role="tabpanel" class="tab active">
+    <div class="layout-coil">
+      <div class="panel form">
+        <h2>Geometry</h2>
+        <div class="actions">
+          <label class="file-btn">Import .DAT<input type="file" id="dat-file" accept=".dat,.DAT,.txt"></label>
+          <button type="button" id="btn-dat-export">Export .DAT</button>
+          <button type="button" id="btn-dat-reset">Restore Coil1</button>
+        </div>
+        <div class="grid2" id="geo-fields"></div>
+        <div id="geo-errors" class="msgs"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Circuits</h2>
+        <div class="toolbar">
+          <div class="seg-btn" role="group" aria-label="Edit mode">
+            <button type="button" data-edit="link" class="active">Link</button>
+            <button type="button" data-edit="cut">Cut</button>
+          </div>
+          <span class="hint" id="edit-hint">Click a tube then the next tube downstream of the refrigerant.</span>
+        </div>
+        <div class="legend-line">
+          <span><i class="ring in"></i>circuit inlet</span>
+          <span><i class="ring out"></i>circuit outlet</span>
+        </div>
+        <div id="coil-edit-svg" class="svg-scroll"></div>
+      </div>
+
+      <div class="panel form">
+        <h2>Circuit list</h2>
+        <p class="hint">One circuit per line, tubes in refrigerant flow order (inlet → outlet).</p>
+        <textarea id="circuit-text" rows="12" spellcheck="false"></textarea>
+        <div class="actions">
+          <button type="button" id="btn-circ-apply">Apply list</button>
+        </div>
+        <div id="circ-summary" class="msgs"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== POINT ===================== -->
+  <section id="tab-point" role="tabpanel" class="tab">
+    <div class="layout-2">
+      <form id="point-form" class="panel form" autocomplete="off">
+        <h2>Operating point</h2>
+        <label>Calculation option <select name="mode" id="point-mode"></select></label>
+        <p class="hint" id="mode-hint"></p>
+
+        <h3>Air</h3>
+        <div class="grid3">
+          <label>Flow rate <span class="u">m³/h</span><input name="air_flow_m3h" type="number" step="any" value="3000" required></label>
+          <label>Temperature <span class="u">°C</span><input name="air_t_c" type="number" step="any" value="5" required></label>
+          <label>Rel. humidity <span class="u">%</span><input name="air_rh_pct" type="number" min="0" max="100" value="90" required></label>
+          <label title="Atmospheric pressure at the air inlet (&quot;Air inlet pressure&quot; in the .opc). Affects psychrometrics; the air flow stays in standard air.">Atm. pressure <span class="u">hPa</span><input name="air_p_hpa" type="number" step="any" min="500" max="1200" value="985" required></label>
+        </div>
+
+        <h3>Refrigerant</h3>
+        <div class="grid3">
+          <label class="mf">Inlet Tsat <span class="u">°C</span><input name="tsat_in_c" type="number" step="any" value="-5"></label>
+          <label class="mf">Inlet pressure <span class="u">kPa</span><input name="p_in_kpa" type="number" step="any" min="0" value="720"></label>
+          <label class="mf">Outlet Tsat <span class="u">°C</span><input name="tsat_out_c" type="number" step="any" value="-5"></label>
+          <label class="mf">Outlet pressure <span class="u">kPa</span><input name="p_out_kpa" type="number" step="any" min="0" value="690"></label>
+          <label class="mf" title="Option 8: minimum superheat among the circuit outlet tubes.">Superheat <span class="u">K</span><input name="sh_k" type="number" step="any" value="5"></label>
+          <label class="mf">Outlet quality <span class="u">–</span><input name="x_out_target" type="number" step="any" min="0" max="1" value="0.95"></label>
+          <label class="mf" title="Starting value of the flow rate solver.">Initial flow <span class="u">kg/h</span><input name="mref_kgh_3" type="number" step="any" value="150"></label>
+          <label class="mf">Flow rate <span class="u">kg/h</span><input name="mref_kgh_6" type="number" step="any" value="150"></label>
+        </div>
+        <div class="grid3">
+          <label>Inlet quality <span class="u">–</span><input name="x_in" type="number" step="any" min="0" max="0.99" value="0.2"></label>
+          <label>Sections / tube<input name="n_sections" type="number" min="1" max="20" step="1" value="4"></label>
+          <label>Refrigerant fluid
+            <select name="fluid">
+              <option value="R32">R32</option>
+              <option value="R410A">R410A</option>
+              <option value="R134a">R134a</option>
+              <option value="R22">R22</option>
+              <option value="R1234yf">R1234yf</option>
+              <option value="R404A">R404A</option>
+              <option value="R407C">R407C</option>
+              <option value="R454B">R454B</option>
+              <option value="R452B">R452B</option>
+              <option value="R507A">R507A</option>
+              <option value="R513A">R513A</option>
+              <option value="R152a">R152a</option>
+              <option value="Propane">Propane (R290)</option>
+            </select>
+          </label>
+          <label>Two-phase correlation
+            <select name="htc">
+              <option value="1">Jung (EVAP default)</option>
+              <option value="2">Thome</option>
+            </select>
+          </label>
+          <label class="m-solver">Solver
+            <select name="solver">
+              <option value="runev3">RUNEV3 (EVAP iteration)</option>
+              <option value="robust">Bisection (robust, slow)</option>
+            </select>
+          </label>
+        </div>
+        <div class="checks"><label title="One coil evaluation per solver step, without EVAP's outer flow-redistribution loop (FRACT2). About 6 to 10 times faster. On the 330-case DOE: identical with imposed pressure and flow, mean gap to EVAP 0.55 % to 0.57 % in full solves; a few ill-conditioned cases move more."><input type="checkbox" name="fast"> Fast mode (single FRACT2 evaluation, ≈ 6× faster)</label></div>
+        <p class="hint" id="coil-hint"></p>
+        <div class="actions">
+          <button type="submit" class="primary" id="btn-calc">Compute</button>
+          <button type="button" id="btn-sires" disabled>Export SI.RES</button>
+          <button type="button" id="btn-json" disabled>Export JSON</button>
+        </div>
+      </form>
+
+      <div class="panel" id="point-result">
+        <div class="empty">Fill in the point then click <b>Compute</b>.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== SWEEP ===================== -->
+  <section id="tab-sweep" role="tabpanel" class="tab">
+    <div class="layout-2">
+      <div class="panel form">
+        <h2>Sweep a variable</h2>
+        <label>Calculation option <select id="sw-mode"></select></label>
+        <p class="hint" id="sw-mode-hint"></p>
+
+        <h3>Swept variable</h3>
+        <label>Variable <select id="sw-var"></select></label>
+        <div class="grid3">
+          <label>From <span class="u" id="sw-unit"></span><input id="sw-from" type="number" step="any"></label>
+          <label>To<input id="sw-to" type="number" step="any"></label>
+          <label>Step<input id="sw-step" type="number" step="any" min="0"></label>
+        </div>
+        <p class="hint" id="sw-npts"></p>
+
+        <h3>Other (fixed) inputs</h3>
+        <div class="grid3" id="sw-fixed"></div>
+        <div class="actions">
+          <button type="button" id="btn-sw-current">Copy values from the Point tab</button>
+        </div>
+        <div class="grid2">
+          <label>Solver
+            <select id="sw-solver">
+              <option value="runev3">RUNEV3</option>
+              <option value="robust">Bisection</option>
+            </select>
+          </label>
+          <label>Sections / tube<input id="sw-sec" type="number" step="1" min="1" max="20"></label>
+          <label title="One coil evaluation per solver step, without EVAP's outer flow-redistribution loop (FRACT2). About 6 to 10 times faster. On the 330-case DOE: identical with imposed pressure and flow, mean gap to EVAP 0.55 % to 0.57 % in full solves; a few ill-conditioned cases move more.">Fast mode
+            <select id="sw-fast">
+              <option value="1">On (≈ 6× faster)</option>
+              <option value="0">Off (EVAP FRACT2 loop)</option>
+            </select>
+          </label>
+          <label>Two-phase correlation
+            <select id="sw-htc">
+              <option value="1">Jung</option>
+              <option value="2">Thome</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="primary" id="btn-sweep-run" disabled>Run</button>
+          <button type="button" id="btn-sweep-stop" disabled>Cancel</button>
+          <button type="button" id="btn-sweep-csv" disabled>Export CSV</button>
+        </div>
+        <div class="progress" id="sweep-progress" hidden><div class="bar"></div><span class="txt"></span></div>
+      </div>
+
+      <div class="panel">
+        <h2>Displayed quantities</h2>
+        <div id="sw-outputs" class="checks"></div>
+        <p class="hint">Checking or unchecking a quantity does not rerun the calculation: each quantity is plotted against the swept variable.</p>
+      </div>
+    </div>
+
+    <div id="sw-charts" class="out-charts"></div>
+
+    <div class="panel">
+      <h3>Results</h3>
+      <p class="hint warn-hint" id="sw-stale" hidden>Coil changed since this sweep: run it again.</p>
+      <div class="table-wrap"><table id="sweep-table" class="data"></table></div>
+      <p class="hint">Click a row to open it in the Point tab with tube-by-tube detail.</p>
+    </div>
+  </section>
+
+  <!-- ===================== TUBES ===================== -->
+  <section id="tab-tubes" role="tabpanel" class="tab">
+    <div id="tubes-empty" class="panel empty">Compute a point first (Point tab) to see tube-by-tube detail.</div>
+    <div id="tubes-content" hidden>
+      <div class="layout-tubes">
+        <div class="panel">
+          <div class="chart-head">
+            <h3>Coil map</h3>
+            <div class="inline"><label>Color <select id="heat-var">
+              <option value="t_out_c">Refrig. outlet T (°C)</option>
+              <option value="x_out">Outlet quality</option>
+              <option value="q_w">Capacity (W)</option>
+              <option value="p_kpa">Inlet pressure (kPa)</option>
+              <option value="t_air_in_c">Air inlet T (°C)</option>
+              <option value="rh_air_in_pct">Air inlet RH (%)</option>
+              <option value="t_surf_c">Surface T (°C)</option>
+              <option value="wet">Wetted fraction</option>
+              <option value="flow_ratio">Circuit flow / mean flow</option>
+            </select></label></div>
+          </div>
+          <div id="heat-legend" class="heat-legend"></div>
+          <div id="heat-svg" class="svg-scroll"></div>
+        </div>
+        <div class="panel">
+          <div class="chart-head">
+            <h3>Profile along circuits</h3>
+            <div class="inline"><label>Quantity <select id="prof-var">
+              <option value="t_out_c">Refrig. T (°C)</option>
+              <option value="x_out">Quality</option>
+              <option value="p_kpa">Pressure (kPa)</option>
+              <option value="q_w">Capacity per tube (W)</option>
+            </select></label></div>
+          </div>
+          <div id="chart-profile"></div>
+          <div id="rows-table"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="chart-head">
+          <h3>Tube-by-tube detail</h3>
+          <div class="actions"><button type="button" id="btn-tubes-csv">Export CSV</button></div>
+        </div>
+        <div class="table-wrap"><table id="tubes-table" class="data"></table></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>Engine: Rust port of NIST EVAP-COND 5.0, EVAP property tables (built-in R32, other fluids loaded on demand). Local computation, in the browser.</footer>
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
