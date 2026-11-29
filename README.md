@@ -26,7 +26,8 @@ split, capacities, pressure drops and outlet conditions.
 - **Two-phase correlations**: Jung-Didion (EVAP default) or Kattan-Thome-Favrat.
 - **Web interface**: coil editor with circuit drawing, operating point,
   variable sweeps on all cores, tube-by-tube maps and profiles, `.DAT` and
-  `SI.RES` export. Everything runs locally in the browser.
+  `SI.RES` export. Everything runs locally in the browser; the fast mode is
+  on by default and can be turned off for the converged circuit flow split.
 
 ## Accuracy
 
