@@ -85,31 +85,56 @@ impl Drop for AirStateGuard {
 }
 
 thread_local! {
+    /// Whether the last coil evaluation met its stopping criterion before
+    /// the pass limit. RUNEV3 updates its flow bounds only after a
+    /// converged evaluation, as EVAP does.
+    static COIL_CONVERGED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// See `COIL_CONVERGED`.
+pub fn last_coil_converged() -> bool {
+    COIL_CONVERGED.with(|c| c.get())
+}
+
+thread_local! {
     /// Group states (NUP) enabled by default for some modes
     /// (1/3/8): EVAP uses the group wet fraction, not the
     /// per-tube fraction. `F_GROUP=1` forces the mode for diagnostics.
     static GROUP_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the RUNEV3 trajectory needs the NUP group states.
-///
-/// EVAP always computes the per-row group state, but the tube heat
-/// transfer uses the per-tube wet fraction; the group state
-/// is a post-processing/display quantity. Enabling it in the tube loop (as
-/// an early port did) changes the superheat curve by up to 1 K and selects
-/// another root on the plateau for short circuits (cases 199, 306, 67, 295,
-/// ...). It remains useful for long serpentine circuits (≥ 21 tubes per
-/// circuit: EVAP1n, cases 165/177), where the C solver follows the group
-/// state closely enough that it reproduces EVAP's branch.
-pub fn group_states_for(geo: &CoilGeometry) -> bool {
+/// How option 1/3 uses the NUP group states.
+pub enum GroupPolicy {
+    /// Per-tube wet fraction only (`NO_GROUP=1`).
+    Never,
+    /// Group wet fraction throughout (`F_GROUP=1`).
+    Always,
+    /// Per-tube wet fraction, as EVAP; the solve is redone with group
+    /// states only when it does not converge (default).
+    Fallback,
+}
+
+/// EVAP always computes the per-row group state, but the tube heat transfer
+/// uses the per-tube wet fraction: the group state is a post-processing
+/// quantity that never reaches the tubes. The port used to enable it for
+/// circuits of ≥ 21 tubes (`GROUP21=1` restores that rule): on the 330-case
+/// DOE this cost 0,2–0,6 % on some twenty cases (288, 69, 308, 160, 322,
+/// ...). It is now only a fallback for solves that end outside the RUNEV3
+/// tolerances: there RUNEV3 is chaotic (the trajectory follows EVAP run by
+/// run, then a 0,1 % gap at a two-phase outlet run sends it on another
+/// path), and the smoother group curve converges.
+pub fn group_policy(geo: &CoilGeometry) -> GroupPolicy {
     if crate::knob_set!("F_GROUP") {
-        return true;
+        return GroupPolicy::Always;
     }
     if crate::knob_set!("NO_GROUP") {
-        return false;
+        return GroupPolicy::Never;
     }
-    let n_circ = geo.circuits.len().max(1);
-    geo.n_tubes() / n_circ >= 21
+    if crate::knob_set!("GROUP21") {
+        let n_circ = geo.circuits.len().max(1);
+        return if geo.n_tubes() / n_circ >= 21 { GroupPolicy::Always } else { GroupPolicy::Never };
+    }
+    GroupPolicy::Fallback
 }
 
 /// Enables group states for as long as the guard lives.
@@ -1548,6 +1573,7 @@ fn evaluate_flows(
     let mix_rows = crate::knob_set!("MIX_ROWS");
     let trace_tube = crate::knob_set!("CORE_TUBE");
 
+    COIL_CONVERGED.with(|c| c.set(false));
     for pass in 0..n_pass_max() {
         computed.fill(false);
         q_total = 0.0;
@@ -2394,6 +2420,7 @@ fn evaluate_flows(
                 break;
             }
         } else if !no_early_stop && pbar_stop {
+            COIL_CONVERGED.with(|c| c.set(true));
             break;
         }
     }

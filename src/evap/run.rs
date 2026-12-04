@@ -196,6 +196,12 @@ pub fn solve_mode3(
     let mut last_t_out = t_sat_out;
     let mut last_x_out = x_in;
     let mut last_sh = 0.0;
+    // Inlet/outlet enthalpies of the last run: EVAP's external flow update
+    // uses them even when the pressure loop moved
+    // P_in after that run.
+    let mut last_h_in = 0.0;
+    let mut last_h_out = 0.0;
+    let mut last_coil_ok = true;
 
     // Stall detection. When the solver state (P_in, m, bounds, mass flow
     // secant) at the start of an external iteration is bit-identical to the
@@ -289,6 +295,9 @@ pub fn solve_mode3(
                 // remain < 1 while the mixture is superheated.
                 last_sh = (r.t_ref_out - t_sat_out_obt).max(0.0);
                 let h_out = h_in + r.q_total / (m * n_circ);
+                last_h_in = h_in;
+                last_h_out = h_out;
+                last_coil_ok = crate::evap::core::last_coil_converged();
                 if crate::knob_set!("RUN_TRACE") {
                     eprintln!(
                         "run {n_runs}: m={m:.6} Pin={p_in:.2} Q={:.3} Pout={:.2} x={:.5} SH={:.3} h_out={:.4}",
@@ -344,11 +353,15 @@ pub fn solve_mode3(
                 if sh_ok {
                     break 'outer;
                 }
-                if d_sh > 0.0 && m_bas <= m {
-                    m_bas = m;
-                }
-                if d_sh < 0.0 && last_sh > 0.0 && m <= m_haut {
-                    m_haut = m;
+                // EVAP moves the bounds only when the coil evaluation
+                // converged.
+                if last_coil_ok || crate::knob_set!("OLD_EXT_BOUNDS") {
+                    if d_sh > 0.0 && m_bas <= m {
+                        m_bas = m;
+                    }
+                    if d_sh < 0.0 && last_sh > 0.0 && m <= m_haut {
+                        m_haut = m;
+                    }
                 }
                 break;
             }
@@ -358,19 +371,29 @@ pub fn solve_mode3(
             p_in = p_new.clamp(100.25, p_haut - 0.25);
         }
         // External mass flow update (secant on superheat).
-        let h_in = h_at_px(table, p_in, x_in)?;
-        let h_out = h_in + last_q / (m * n_circ);
+        // Enthalpies of the last run, as EVAP (`OLD_EXT_BOUNDS=1`
+        // recomputes h_in at the updated P_in, as the port used to).
+        let (h_in, h_out) = if crate::knob_set!("OLD_EXT_BOUNDS") {
+            let h_in = h_at_px(table, p_in, x_in)?;
+            (h_in, h_in + last_q / (m * n_circ))
+        } else {
+            (last_h_in, last_h_out)
+        };
         m_before_step = Some(m);
         if air_in.t - last_t_out < 1.0 {
             m_bas = m;
             m *= 1.25;
         } else {
             let d_sh = last_sh - sh_target;
-            if d_sh > 0.0 && m_bas <= m {
-                m_bas = m;
-            }
-            if d_sh < 0.0 && last_sh > 0.0 && m <= m_haut {
-                m_haut = m;
+            // The bounds are only moved in the pressure loop (above);
+            // EVAP does not touch them here.
+            if crate::knob_set!("OLD_EXT_BOUNDS") {
+                if d_sh > 0.0 && m_bas <= m {
+                    m_bas = m;
+                }
+                if d_sh < 0.0 && last_sh > 0.0 && m <= m_haut {
+                    m_haut = m;
+                }
             }
             let m_cand = m * (h_out - h_in) / (h_cible - h_in);
             let m_new = if crate::knob_set!("SEC4_PER_CIRCUIT") {

@@ -36,7 +36,7 @@ Validated against EVAP-COND 5.0 on a design of experiments of 330 cases
 | Comparison | Cases | Mean deviation on Q | 95th percentile |
 |---|---:|---:|---:|
 | Imposed inlet pressure and flow rate (option 5) | 252 | 0.04 % | 0.12 % |
-| Full solve on outlet Tsat and superheat (option 3) | 253 | 0.15 % | 0.54 % |
+| Full solve on outlet Tsat and superheat (option 3) | 253 | 0.14 % | 0.46 % |
 
 The larger deviations of full solves come from a few ill-conditioned cases
 where the superheat is very sensitive to the flow rate.
