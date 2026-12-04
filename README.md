@@ -44,7 +44,8 @@ where the superheat is very sensitive to the flow rate.
 Below the lowest pressure of its tables EVAP calls REFPROP directly. The
 port can use optional low-pressure tables instead (`data/fluids/<F>.low.evp`,
 pure fluids only), generated locally from an EVAP-COND installation with
-`tools/gen_low_tables.sh`. Only the R32 one is shipped; without them a
+`tools/gen_low_tables.sh`. Only the R32 one is shipped (and embedded in
+the web interface); without them a
 solve that leaves the table stops with an error, as in one case of the
 comparison above.
 

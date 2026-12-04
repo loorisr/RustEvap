@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 
 /// Embedded R32 table (same file as the engine tests).
 const TABLE_EVP: &str = include_str!("../../data/fluids/R32.evp");
+/// Embedded R32 low-pressure extension (below the main table's pmin).
+const TABLE_LOW_EVP: &str = include_str!("../../data/fluids/R32.low.evp");
 /// Default coil.
 pub const DEFAULT_DAT: &str = include_str!("../../Coil1.DAT");
 
@@ -53,7 +55,10 @@ fn table_for(name: &str) -> Result<&'static Table, String> {
 
 pub fn init() -> Result<(), String> {
     if TABLE.get().is_none() {
-        let t = Table::parse(TABLE_EVP)?;
+        let mut t = Table::parse(TABLE_EVP)?;
+        if !t.attach_low_text(TABLE_LOW_EVP) {
+            return Err("R32 low-pressure table rejected".into());
+        }
         let _ = TABLE.set(t);
     }
     Ok(())
@@ -957,6 +962,14 @@ mod tests {
 
     fn coil() -> CoilDto {
         serde_json::from_str(&parse_dat(DEFAULT_DAT).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn embedded_r32_low_table() {
+        // Same table as `Table::load` gives the command-line engine.
+        let tb = table().unwrap();
+        assert!(tb.low.is_some());
+        assert!(tb.bblpth(0.8 * tb.pmin, false).is_ok());
     }
 
     #[test]

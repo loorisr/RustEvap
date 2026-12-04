@@ -262,17 +262,27 @@ impl Table {
         ];
         for c in candidates {
             let Ok(txt) = fs::read_to_string(&c) else { continue };
-            let Ok(low) = Self::parse(&txt) else { continue };
-            if low.fluid.eq_ignore_ascii_case(&self.fluid)
-                && (low.mm - self.mm).abs() < 1.0e-6
-                && low.pmin < self.pmin
-                && low.pmax > self.pmin
-                && !low.log_p
-            {
-                self.low = Some(Box::new(low));
+            if self.attach_low_text(&txt) {
                 return;
             }
         }
+    }
+
+    /// Attaches a low-pressure table given as file text (the web build
+    /// embeds it). Returns false, leaving the table unchanged, when the text
+    /// does not parse or is not an extension of this table.
+    pub fn attach_low_text(&mut self, txt: &str) -> bool {
+        let Ok(low) = Self::parse(txt) else { return false };
+        if low.fluid.eq_ignore_ascii_case(&self.fluid)
+            && (low.mm - self.mm).abs() < 1.0e-6
+            && low.pmin < self.pmin
+            && low.pmax > self.pmin
+            && !low.log_p
+        {
+            self.low = Some(Box::new(low));
+            return true;
+        }
+        false
     }
 
     /// Extension table to use at pressure `p` (below `pmin`).
