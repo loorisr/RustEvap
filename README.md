@@ -36,10 +36,17 @@ Validated against EVAP-COND 5.0 on a design of experiments of 330 cases
 | Comparison | Cases | Mean deviation on Q | 95th percentile |
 |---|---:|---:|---:|
 | Imposed inlet pressure and flow rate (option 5) | 252 | 0.04 % | 0.12 % |
-| Full solve on outlet Tsat and superheat (option 3) | 253 | 0.14 % | 0.46 % |
+| Full solve on outlet Tsat and superheat (option 3) | 253 | 0.10 % | 0.36 % |
 
 The larger deviations of full solves come from a few ill-conditioned cases
 where the superheat is very sensitive to the flow rate.
+
+Below the lowest pressure of its tables EVAP calls REFPROP directly. The
+port can use optional low-pressure tables instead (`data/fluids/<F>.low.evp`,
+pure fluids only), generated locally from an EVAP-COND installation with
+`tools/gen_low_tables.sh`. Only the R32 one is shipped; without them a
+solve that leaves the table stops with an error, as in one case of the
+comparison above.
 
 ## Build
 
@@ -116,6 +123,7 @@ Tabs:
 | `examples/` | EVAP-COND sample cases, benchmark example |
 | `tests/data/` | Coils and cases used by the tests |
 | `tools/gen_evp.py` | Table generator for other pure fluids (CoolProp) |
+| `tools/gen_low_tables.sh` | Low-pressure tables from NIST TableGen 2 (EVAP-COND install); R32 shipped |
 | `Coil1.DAT` | Default coil of the web interface (3 rows × 30 tubes, 5 circuits) |
 
 ## License

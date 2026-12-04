@@ -14,6 +14,11 @@ notice below applies to the EVAP-COND software and to the EVAP-COND data files
 redistributed in this repository (examples/evap-cond/HX/,
 tests/data/, data/fluids/).
 
+data/fluids/R32.low.evp is not part of the EVAP-COND distribution: it was
+generated with the TableGen 2 program (gen-table.exe, based on NIST REFPROP)
+shipped with EVAP-COND 5.0, using the same settings format as the EVAP-COND
+tables, over a lower pressure range (tools/gen_low_tables.sh).
+
 ---------------------------------------------------------------------------
 NIST notice for EVAP-COND 5.0 (reproduced unmodified):
 

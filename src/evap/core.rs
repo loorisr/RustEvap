@@ -52,12 +52,12 @@ struct RowCarry {
 }
 
 thread_local! {
-    /// Row state carried over from one coil evaluation to the next
-    /// (enabled with the circuit flows, `FlowStateGuard`): EVAP does not
-    /// reset the row wet factor and film at the start of an evaluation, so
-    /// pass 1 of a RUNEV3 run uses the wet factor and the film of the
-    /// previous run (checked on case 145).
-    /// `NO_ROW_CARRY=1` restarts from a dry coil at every call.
+    /// Row and tube state of the previous coil evaluation, only used with
+    /// `ROW_CARRY=1` (diagnostic). EVAP keeps these values in memory between
+    /// two evaluations, but pass 1 does not use them: the mean outlet
+    /// enthalpy per pass computed by EVAP is reproduced within 0.016 kJ/kg
+    /// when every evaluation starts from a dry coil, while the carry put
+    /// pass 1 3-6 kJ/kg too high. DOE option 3: MAPE 0.140 % -> 0.100 %.
     static ROW_STATE: std::cell::RefCell<Option<RowCarry>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1552,7 +1552,7 @@ fn evaluate_flows(
     let mut stop = StopCriterion::new(crate::knob_set!("STOP_N"));
     // Latent temperature rise from the previous pass, per tube.
     let mut dt_lat_state = vec![0.0f64; nt];
-    if FLOW_STATE.with(|st| st.borrow().0) && !crate::knob_set!("NO_ROW_CARRY") {
+    if FLOW_STATE.with(|st| st.borrow().0) && crate::knob_set!("ROW_CARRY") {
         ROW_STATE.with(|st| {
             if let Some(r) = &*st.borrow() {
                 if r.f_row.len() == nr {
