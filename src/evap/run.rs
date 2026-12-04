@@ -155,9 +155,21 @@ pub fn solve_mode3(
     let _flow_guard = crate::evap::core::FlowStateGuard::begin();
     let t_sat_out = t_sat_out_c + f32c(273.15);
     let p_cible = sat_p(table, t_sat_out)?;
+    // Target enthalpy: EVAP runs a (T, P) flash, then evaluates the
+    // equation of state (REFPROP ENTHAL) at (T_sat + SH, 1/v_v) with the
+    // VAPOR volume of the flash. EVAP values: 384.4830 (DOE 246), 388.9008
+    // (194), 392.5403 (283), reproduced to 1e-4; the table h was off by up to
+    // 2.4 kJ/kg just above the dew line. Only the R32 EOS is ported.
+    // `H_CIBLE_TABLE=1` keeps the table value.
     let h_cible = table
         .tp_flash(t_sat_out + sh_target, p_cible, table.pc)
-        .map(|f| f.h / table.mm)
+        .map(|f| {
+            if table.fluid.eq_ignore_ascii_case("R32") && !crate::knob_set!("H_CIBLE_TABLE") {
+                crate::evap::eos::h_tr(t_sat_out + sh_target, 1.0 / f.vv) / table.mm
+            } else {
+                f.h / table.mm
+            }
+        })
         .map_err(|e| format!("TPFLSH target: {}", e.0))?;
     let mut p_in = sat_p(table, t_sat_out + 3.5)?;
     let p_haut = sat_p(table, air_in.t).unwrap_or(table.pmax - 1.0);
@@ -194,6 +206,18 @@ pub fn solve_mode3(
     // Stopping keeps the result and saves the runs (31 → 11 on case 145).
     // NO_STALL_STOP=1 restores the full 25 external iterations.
     let mut prev_state: Option<(Vec<u64>, Vec<f64>)> = None;
+    // Out-of-table runs. At strong superheat or large Δp the tube pressure
+    // can fall below the table (DOE 246 after ×1.25: 247 kPa; DOE 21 after
+    // the secant: 238 kPa) where EVAP falls back on REFPROP. The run that
+    // follows a step is then retried with half that step (mass, then
+    // pressure); a failing first run is retried at 0.8 × flow (lower bound
+    // of the EVAP internal flow step), at most 5 times.
+    // `NO_STEP_RETRY=1` propagates the error as before.
+    let mut m_before_step: Option<f64> = None;
+    let mut p_before_step: Option<f64> = None;
+    let mut any_ok = false;
+    let mut first_retries = 0;
+    let retry = !crate::knob_set!("NO_STEP_RETRY");
     'outer: for _outer in 0..25 {
         let mut solver_bits = vec![p_in.to_bits(), m.to_bits(), m_bas.to_bits(), m_haut.to_bits()];
         solver_bits.extend(sec4.state_bits());
@@ -213,11 +237,11 @@ pub fn solve_mode3(
         // Pressure secant reset at the start of each external iteration.
         sec3 = Secant::new();
         for _p_iter in 0..20 {
-            let h_in = h_at_px(table, p_in, x_in)?;
+            let mut h_in = h_at_px(table, p_in, x_in)?;
 
             for _k in 0..20 {
                 n_runs += 1;
-                let r = evaluate_x(
+                let r = match evaluate_x(
                     table,
                     geo,
                     air_in,
@@ -226,7 +250,34 @@ pub fn solve_mode3(
                     m * n_circ,
                     n_sections,
                     x_in,
-                )?;
+                ) {
+                    Ok(r) => {
+                        any_ok = true;
+                        m_before_step = None;
+                        p_before_step = None;
+                        r
+                    }
+                    Err(e) => {
+                        if !retry {
+                            return Err(e);
+                        }
+                        if crate::knob_set!("RUN_TRACE") {
+                            eprintln!("run {n_runs} failed (m={m:.6} Pin={p_in:.2}): {e}");
+                        }
+                        if let Some(m0) = m_before_step.filter(|&m0| (m - m0).abs() > 1.0e-3 * m0) {
+                            m = 0.5 * (m0 + m);
+                        } else if let Some(p0) = p_before_step.filter(|&p0| (p_in - p0).abs() > 0.01) {
+                            p_in = 0.5 * (p0 + p_in);
+                            h_in = h_at_px(table, p_in, x_in)?;
+                        } else if !any_ok && first_retries < 5 {
+                            first_retries += 1;
+                            m *= 0.8;
+                        } else {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                };
                 last_q = r.q_total;
                 last_p_out = r.p_out;
                 last_t_out = r.t_ref_out;
@@ -245,12 +296,12 @@ pub fn solve_mode3(
                     );
                 }
 
-                // Measured offset: at circuit dryout, Rust has Q 0,13 % below EVAP
-                // (id71, run 19: Q 0,199026 versus 0,199278 kW, i.e. an outlet quality
-                // lower by 0,001 to 0,0015), which flips EVAP's x ≥ 0,999 threshold
-                // and changes the retained mass flow by 7 % on a superheat plateau. We compensate
-                // in the mass flow reduction stop test (`X_BREAK_TOL=0` to remove it).
-                let x_break_tol = crate::knob_var!("X_BREAK_TOL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0015);
+                // EVAP stops reducing the flow when the outlet quality
+                // reaches 0,9999. `X_BREAK_TOL` lowers that threshold
+                // (diagnostic; the 0,0015 once needed by id71 is no longer
+                // needed since the dryout enthalpy follows EVAP, and it made
+                // case 177 miss the converged branch).
+                let x_break_tol = crate::knob_var!("X_BREAK_TOL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                 if r.x_out > f32c(0.9999) - x_break_tol {
                     break;
                 }
@@ -267,16 +318,20 @@ pub fn solve_mode3(
 
             let d_p = p_cible - last_p_out;
             let d_sh = last_sh - sh_target;
+            // EVAP compares both residuals with the same 0,5 band:
+            // `|P_cible − P_out| < 0,5` and `|SH_out − SH_cible| < 0,5`.
+            // The one-sided test below is
+            // kept only as a diagnostic switch: it makes the solver keep
+            // increasing the flow when EVAP would already accept a small
+            // positive overshoot, which selects another root on the
+            // superheat plateau (e.g. case 294, +7 % on the flow rate).
             let tol: f64 = crate::knob_var!("SH_TOL")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0.55);
-            // EVAP always converges on superheat from below
-            // (obtained = target − 0,2 to 0,5 K). We therefore accept an
-            // overshoot only if it is nearly zero; otherwise we keep
-            // increasing the mass flow until it drops below the target. Non-uniform
-            // rows keep the old criterion (lower branch).
-            let sh_ok = if geo.uniform_rows() {
+                .unwrap_or(0.5);
+            // Symmetric by default, as in EVAP. `SH_ONE_SIDED=1`
+            // restores the old (wrong) one-sided test for diagnostics.
+            let sh_ok = if crate::knob_set!("SH_ONE_SIDED") && geo.uniform_rows() {
                 if d_sh <= 0.0 {
                     -d_sh <= tol
                 } else {
@@ -298,12 +353,14 @@ pub fn solve_mode3(
                 break;
             }
 
+            p_before_step = Some(p_in);
             let p_new = sec3.update(p_in, d_p, 0.25 * d_p.abs(), 100.0, p_haut, 0.5);
             p_in = p_new.clamp(100.25, p_haut - 0.25);
         }
         // External mass flow update (secant on superheat).
         let h_in = h_at_px(table, p_in, x_in)?;
         let h_out = h_in + last_q / (m * n_circ);
+        m_before_step = Some(m);
         if air_in.t - last_t_out < 1.0 {
             m_bas = m;
             m *= 1.25;
@@ -316,8 +373,15 @@ pub fn solve_mode3(
                 m_haut = m;
             }
             let m_cand = m * (h_out - h_in) / (h_cible - h_in);
-            let m_new = sec4.update(m, d_sh, (m_cand - m).abs(), m_bas, m_haut, 1.0e-4);
+            let m_new = if crate::knob_set!("SEC4_PER_CIRCUIT") {
+                sec4.update(m, d_sh, (m_cand - m).abs(), m_bas, m_haut, 1.0e-4)
+            } else {
+                sec4.update(m * n_circ, d_sh, (m_cand - m).abs() * n_circ, m_bas * n_circ, m_haut * n_circ, 1.0e-4) / n_circ
+            };
             m = m_new.clamp(f32c(0.95) * m_cand, f32c(1.05) * m_cand);
+            if crate::knob_set!("RUN_TRACE") {
+                eprintln!("ext: h_in={h_in:.4} h_out={h_out:.4} h_cible={h_cible:.4} d_sh={d_sh:.3} m_cand={m_cand:.7} sec={m_new:.7} m={m:.7} bas={m_bas:.7} haut={m_haut:.7}");
+            }
         }
     }
 

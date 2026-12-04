@@ -1133,12 +1133,12 @@ mod tests {
         };
         // (mode, Q kW, m kg/h, P_in kPa) printed by `run_evap`.
         for (mode, q, m, p_in) in [
-            (1, 11.906, 163.30, 717.4),
-            (2, 12.317, 184.53, 722.3),
-            (3, 11.899, 163.55, 718.6),
-            (4, 12.280, 183.98, 722.8),
-            (5, 11.105, 150.00, 718.6),
-            (8, 11.706, 159.51, 717.3),
+            (1, 11.834, 162.06, 717.5),
+            (2, 12.317, 184.55, 722.3),
+            (3, 11.856, 162.75, 718.3),
+            (4, 12.276, 183.89, 722.8),
+            (5, 11.104, 150.00, 718.6),
+            (8, 11.632, 158.23, 717.2),
         ] {
             let r = simulate_req(&mk(mode)).unwrap();
             eprintln!("mode {mode}: Q={:.3} m={:.2} Pin={:.1} {:?}", r.q_total_w / 1e3, r.m_ref_kgh, r.p_in_kpa, r.messages);
@@ -1155,8 +1155,8 @@ mod tests {
         // Fast mode = `BAL_FAST=1 run_evap`.
         let r = simulate_req(&SimRequest { fast: true, ..mk(3) }).unwrap();
         assert!((r.q_total_w / 1e3 - 11.856).abs() < 0.0015, "fast Q {}", r.q_total_w);
-        assert!((r.m_ref_kgh - 162.97).abs() < 0.015, "fast m {}", r.m_ref_kgh);
-        assert!((r.p_in_kpa - 718.8).abs() < 0.15, "fast P_in {}", r.p_in_kpa);
+        assert!((r.m_ref_kgh - 162.75).abs() < 0.015, "fast m {}", r.m_ref_kgh);
+        assert!((r.p_in_kpa - 718.3).abs() < 0.15, "fast P_in {}", r.p_in_kpa);
     }
 
     /// Fast mode = `BAL_FAST=1`: single evaluation, Coil1 within 0,1 % of

@@ -38,6 +38,29 @@ thread_local! {
     static FLOW_STATE: std::cell::RefCell<(bool, Option<Vec<f64>>)> = const { std::cell::RefCell::new((false, None)) };
 }
 
+/// Row state left by the last pass: wet factor, film thickness and film
+/// conductance.
+#[derive(Clone)]
+struct RowCarry {
+    f_row: Vec<f64>,
+    delta_row: Vec<f64>,
+    k_film_row: Vec<f64>,
+    /// Per tube: latent state and Δp of the last pass (outlet pressure
+    /// estimate of the first section).
+    dt_lat: Vec<f64>,
+    dp_tube: Vec<f64>,
+}
+
+thread_local! {
+    /// Row state carried over from one coil evaluation to the next
+    /// (enabled with the circuit flows, `FlowStateGuard`): EVAP does not
+    /// reset the row wet factor and film at the start of an evaluation, so
+    /// pass 1 of a RUNEV3 run uses the wet factor and the film of the
+    /// previous run (checked on case 145).
+    /// `NO_ROW_CARRY=1` restarts from a dry coil at every call.
+    static ROW_STATE: std::cell::RefCell<Option<RowCarry>> = const { std::cell::RefCell::new(None) };
+}
+
 thread_local! {
     /// Air state (T, W per tube) carried over from one coil evaluation to
     /// the next: EVAP reuses the per-tube air state as the starting point of
@@ -68,11 +91,35 @@ thread_local! {
     static GROUP_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether the RUNEV3 trajectory needs the NUP group states.
+///
+/// EVAP always computes the per-row group state, but the tube heat
+/// transfer uses the per-tube wet fraction; the group state
+/// is a post-processing/display quantity. Enabling it in the tube loop (as
+/// an early port did) changes the superheat curve by up to 1 K and selects
+/// another root on the plateau for short circuits (cases 199, 306, 67, 295,
+/// ...). It remains useful for long serpentine circuits (≥ 21 tubes per
+/// circuit: EVAP1n, cases 165/177), where the C solver follows the group
+/// state closely enough that it reproduces EVAP's branch.
+pub fn group_states_for(geo: &CoilGeometry) -> bool {
+    if crate::knob_set!("F_GROUP") {
+        return true;
+    }
+    if crate::knob_set!("NO_GROUP") {
+        return false;
+    }
+    let n_circ = geo.circuits.len().max(1);
+    geo.n_tubes() / n_circ >= 21
+}
+
 /// Enables group states for as long as the guard lives.
 pub struct GroupModeGuard(bool);
 impl GroupModeGuard {
     pub fn begin() -> Self {
-        let old = GROUP_MODE.with(|c| c.replace(true));
+        let old = GROUP_MODE.with(|c| c.get());
+        if !crate::knob_set!("NO_GROUP") {
+            GROUP_MODE.with(|c| c.set(true));
+        }
         GroupModeGuard(old)
     }
 }
@@ -127,12 +174,14 @@ pub struct FlowStateGuard;
 impl FlowStateGuard {
     pub fn begin() -> Self {
         FLOW_STATE.with(|s| *s.borrow_mut() = (true, None));
+        ROW_STATE.with(|s| *s.borrow_mut() = None);
         FlowStateGuard
     }
 }
 impl Drop for FlowStateGuard {
     fn drop(&mut self) {
         FLOW_STATE.with(|s| *s.borrow_mut() = (false, None));
+        ROW_STATE.with(|s| *s.borrow_mut() = None);
     }
 }
 
@@ -152,6 +201,17 @@ pub(crate) fn carried_state() -> Vec<f64> {
             }
             None => v.push(-1.0),
         }
+    });
+    ROW_STATE.with(|s| match &*s.borrow() {
+        Some(r) => {
+            v.push(r.f_row.len() as f64);
+            v.extend_from_slice(&r.f_row);
+            v.extend_from_slice(&r.delta_row);
+            v.extend(r.k_film_row.iter().map(|k| k.min(1.0e29)));
+            v.extend_from_slice(&r.dt_lat);
+            v.extend_from_slice(&r.dp_tube);
+        }
+        None => v.push(-1.0),
     });
     AIR_STATE.with(|s| {
         let s = s.borrow();
@@ -437,9 +497,11 @@ pub fn evaluate_balanced(
                 }
             }
         });
-        // Default: converged FRACT2 coupling (EVAP). BAL_FAST=1 (or
-        // `FastBalanceGuard`) restores the old single-evaluation path.
-        if !crate::knob_set!("BAL_FAST") && !FAST_BALANCE.with(|c| c.get()) {
+        // EVAP evaluates the coil once per run (1 evaluation and 14/18
+        // circuit rebalancings on cases 145/117 in mode 5): the circuit
+        // flows are only rebalanced between passes.
+        // `FRACT2_OUTER=1` restores the outer converged FRACT2 loop.
+        if crate::knob_set!("FRACT2_OUTER") && !crate::knob_set!("BAL_FAST") && !FAST_BALANCE.with(|c| c.get()) {
             return evaluate_fract2_converged(
                 table, geo, air_in, airflow_m3h, p_in, m_ref, n_sections, x_inlet, fl,
             );
@@ -542,8 +604,13 @@ fn fract2(r: &[f64]) -> Option<Vec<f64>> {
 /// rows (same flow per tube) and a 4×32×4 campaign (44 converged cases).
 /// The port's 4-row air HTC is 2,5 % too high; the 3- and 5-row values
 /// stay at 1,0 (310 3-row points and the 5-row cases already within 0,3 %).
+///
+/// Disabled by default: at the first tube of DOE case 75 (4 rows), EVAP's
+/// air HTC before fin efficiency is 0,0581 kW/m² K, i.e. the uncorrected
+/// port value (0,0566 with 0,975).
+/// `ROW4_HTC=1` restores the factor.
 fn air_htc_row_factor(n_rows: usize) -> f64 {
-    if n_rows == 4 { 0.975 } else { 1.0 }
+    if n_rows == 4 && crate::knob_set!("ROW4_HTC") { 0.975 } else { 1.0 }
 }
 
 /// Evaluates the coil with an imposed flow per circuit.
@@ -762,6 +829,12 @@ struct PassSums {
     sum_q: Vec<f64>,
     sum_tw_q: Vec<f64>,
     n_q: Vec<usize>,
+    /// EVAP running mean of the surface/wall temperatures per row: every
+    /// tube of the row increments the count, only two-phase tubes update
+    /// the mean.
+    run_ts: Vec<f64>,
+    run_tw: Vec<f64>,
+    run_n: Vec<f64>,
     /// Σ T_b·wet, Σ T_fin·wet and Σ wet over the wet tubes.
     sum_tb_wet: Vec<f64>,
     sum_tf_wet: Vec<f64>,
@@ -780,6 +853,9 @@ impl PassSums {
             sum_q: vec![0.0; nr],
             sum_tw_q: vec![0.0; nr],
             n_q: vec![0; nr],
+            run_ts: vec![0.0; nr],
+            run_tw: vec![0.0; nr],
+            run_n: vec![0.0; nr],
             sum_tb_wet: vec![0.0; nr],
             sum_tf_wet: vec![0.0; nr],
             sum_wet: vec![0.0; nr],
@@ -1026,8 +1102,13 @@ fn post_process_rows(rows: &mut RowState, sums: &PassSums, inp: &RowPassInput) {
 
         // EVAP accumulates T_surf only for tubes still two-phase.
         if sums.n_q[row] > 0 {
-            rows.t_surf_row[row] = sums.sum_tb_q[row] / sums.sum_q[row];
-            rows.t_wall_row[row] = sums.sum_tw_q[row] / sums.sum_q[row];
+            if crate::knob_set!("TSURF_MAIR") {
+                rows.t_surf_row[row] = sums.sum_tb_q[row] / sums.sum_q[row];
+                rows.t_wall_row[row] = sums.sum_tw_q[row] / sums.sum_q[row];
+            } else {
+                rows.t_surf_row[row] = sums.run_ts[row];
+                rows.t_wall_row[row] = sums.run_tw[row];
+            }
         }
         {
             let a = ((pass as f64) * 0.047_333_333).clamp(0.0, 1.0);
@@ -1155,6 +1236,9 @@ fn post_process_rows(rows: &mut RowState, sums: &PassSums, inp: &RowPassInput) {
             } else {
                 0.0
             }; }
+        }
+        if crate::knob_set!("AIR_DUMP") {
+            eprintln!("FROW {pass} {row} ts_raw={:.4} tw_raw={:.4} film={:.5} delta={:.4e} f={:.6} ts_rel={:.4} tw_rel={:.4} grp_t={:.4} grp_w={:.6} t_in_g={t_in_g:.4} w_in_g={w_in_g:.6}", rows.t_surf_row[row], rows.t_wall_row[row], rows.k_film_row[row], rows.delta_row[row], rows.f_row[row], rows.ts_rel[row], rows.tw_rel[row], rows.grp_t_out[row], rows.grp_w_out[row]);
         }
         if f_group_mode {
             // NUP group chain: the inlet of group g is the
@@ -1311,10 +1395,24 @@ fn evaluate_flows(
     }
 
     let w_in = air_props(AirMode::FromRh, air_in.t, air_in.p_kpa, air_in.rh, 0.0).w;
-    let sat0 = table
-        .bblpth(p_in, true)
-        .map_err(|e| format!("BBLPTH(init): {}", e.0))?
-        .t;
+    // Inlet refrigerant temperature: T of the (P_in, x_in) flash. Same as
+    // the bubble point for a pure fluid; with a glide EVAP takes the inlet
+    // state (DOE 145, R404A: initial tube air 293.167 K = this T, against
+    // 293.153 K with the bubble point). `INIT_T_BUBBLE=1` restores it.
+    let sat0 = if crate::knob_set!("INIT_T_BUBBLE") {
+        table
+            .bblpth(p_in, true)
+            .map_err(|e| format!("BBLPTH(init): {}", e.0))?
+            .t
+    } else {
+        table
+            .pq_flash(p_in, x_inlet, table.pc)
+            .map_err(|e| format!("PQFLSH(init): {}", e.0))?
+            .t
+    };
+    if crate::knob_set!("SEC_IN_TRACE") {
+        eprintln!("INIT p_in={p_in:.4} x_in={x_inlet:.5} sat0={sat0:.4} t_air={:.4}", air_in.t);
+    }
 
     // Pre-pass air initialization:
     // linear profile over (n_rows + 1) steps between the inlet air and
@@ -1348,12 +1446,26 @@ fn evaluate_flows(
         air_prev_t[i] = air_in.t - off * dt_row;
         air_prev_w[i] = w_in - off * dw_row;
     }
+    // Tube inlets of the initial profile: row r receives T_air − r·ΔT.
+    // EVAP uses them as they are at the first pass and only mixes the
+    // upstream outlets at the end of each pass: mixing two identical
+    // initial outlets at 101.325 kPa can fall into the supersaturated
+    // branch and heat the air (DOE 145: 293.449 K instead of 293.167 K).
+    // `AIR_PASS0_MIX=1` restores the mixing at pass 0.
+    let pass0_profile = !crate::knob_set!("AIR_PASS0_MIX");
+    for i in 0..nt {
+        let row = geo.row_of(i + 1) as f64;
+        air_in_t[i] = air_in.t - row * dt_row;
+        air_in_w[i] = w_in - row * dw_row;
+    }
     // Resume the air state from the previous call (EVAP does not reset
     // it between two coil evaluations of the same solver).
     let (air_state_on, stored_air) =
         AIR_STATE.with(|s| (s.borrow().0, s.borrow().1.clone()));
+    let mut pass0_profile = pass0_profile;
     if let Some(st) = stored_air {
         if st.len() == nt {
+            pass0_profile = false;
             for i in 0..nt {
                 air_prev_t[i] = st[i].0;
                 air_prev_w[i] = st[i].1;
@@ -1415,6 +1527,21 @@ fn evaluate_flows(
     let mut stop = StopCriterion::new(crate::knob_set!("STOP_N"));
     // Latent temperature rise from the previous pass, per tube.
     let mut dt_lat_state = vec![0.0f64; nt];
+    if FLOW_STATE.with(|st| st.borrow().0) && !crate::knob_set!("NO_ROW_CARRY") {
+        ROW_STATE.with(|st| {
+            if let Some(r) = &*st.borrow() {
+                if r.f_row.len() == nr {
+                    rows.f_row.clone_from(&r.f_row);
+                    rows.delta_row.clone_from(&r.delta_row);
+                    rows.k_film_row.clone_from(&r.k_film_row);
+                }
+                if r.dt_lat.len() == nt && !crate::knob_set!("NO_TUBE_CARRY") {
+                    dt_lat_state.clone_from(&r.dt_lat);
+                    dp_tube_prev.clone_from(&r.dp_tube);
+                }
+            }
+        });
+    }
     // Exact EVAP group states for f (see `RowState::rows.grp_t_out`);
     // `F_OLD=1` reverts to the average of the tube f values.
     let f_exact = !crate::knob_set!("F_OLD") && !crate::knob_set!("F_GROUP");
@@ -1510,10 +1637,15 @@ fn evaluate_flows(
                         .bblpth(p_in, true)
                         .map_err(|e| format!("BBLPTH: {}", e.0))?;
                     // Mass inlet quality (EVAP): for a mixture, ≠ the table's molar quality.
+                    // EVAP takes h from the (P, mass quality) flash
+                    // (R404A, 960.55 kPa, x 0,138 → 93,380622 kJ/kg; the
+                    // fixed point of `h_from_mass_x` gives 93,4390).
                     if crate::knob_set!("MOLE_X") {
                         sat.h + x_inlet * (table.bblpth(p_in, false).map_err(|e| e.0)?.h - sat.h)
-                    } else {
+                    } else if crate::knob_set!("H_IN_MASS_X") {
                         table.h_from_mass_x(p_in, x_inlet).ok_or("h(x) entrée")?
+                    } else {
+                        table.pq_flash(p_in, x_inlet, table.pc).map_err(|e| format!("PQFLSH(entrée): {}", e.0))?.h
                     }
                 };
                 x = x_inlet;
@@ -1569,10 +1701,16 @@ fn evaluate_flows(
                     } else {
                         (iter - 15.0) / (iter - 14.0)
                     }
-                } else if crate::knob_set!("ALPHA_SHIFT") {
-                    (((pass as f64) - 1.0).max(0.0) * 0.047_333_333).clamp(0.0, 1.0)
-                } else {
+                } else if crate::knob_set!("ALPHA_NOSHIFT") {
                     ((pass as f64) * 0.047_333_333).clamp(0.0, 1.0)
+                } else {
+                    // The ramp is applied at the end of pass `iter`
+                    // (1-based) to build the inlets of the next pass, so
+                    // pass index `pass` sees (pass−1)·0,0473: pass 1 uses
+                    // the upstream outlets unrelaxed (case 145, tube 33:
+                    // EVAP 307,23 K / 0,015620).
+                    // `ALPHA_NOSHIFT`: old schedule pass·0,0473.
+                    (((pass as f64) - 1.0).max(0.0) * 0.047_333_333).clamp(0.0, 1.0)
                 };
                 let (t_up, w_up) = if up1 == 0 && up2 == 0 {
                     (air_in.t, w_in)
@@ -1620,6 +1758,8 @@ fn evaluate_flows(
                 // with its previous value (0).
                 let (t_end, w_end) = if up1 == 0 && up2 == 0 {
                     (air_in.t, w_in)
+                } else if pass == 0 && pass0_profile {
+                    (air_in_t[i], air_in_w[i])
                 } else {
                     (
                         alpha_end * air_in_t[i] + (1.0 - alpha_end) * t_up,
@@ -1777,6 +1917,12 @@ fn evaluate_flows(
                             frac,
                             dp_mult: 1.0,
                         };
+                        if crate::knob_set!("SEC_IN_TRACE") {
+                            eprintln!(
+                                "SECIN p{pass} tube{tube} x={x:.5} tair={:.5} cp={:.6} mair={:.6} hair={:.6} film={:.4e} p={p:.3} m={m_circ:.6}",
+                                air.t, ap.cp, m_air_tube[i], h_eff, tube_geom.h_film
+                            );
+                        }
                         let o = two_phase_evap(table, &inp, &tube_geom)?;
                         let mut r = o.r;
                         let rem = frac - o.frac_used;
@@ -1837,7 +1983,7 @@ fn evaluate_flows(
                         let p_fric = p - r.dp * geo.dp_ref_mult;
                         let f_out = table
                             .ph_flash(p_fric, r.h_out * table.mm, table.pc)
-                            .map_err(|e| format!("PHFLSH(accel out): {}", e.0))?;
+                            .map_err(|e| format!("PHFLSH(accel out, p={p_fric:.2}, h={:.3}): {}", r.h_out, e.0))?;
                         { let (mlo, mvo) = (table.mm, table.mm); accel_dp(g, mlo, mvo, x, f_out.q, f_out.vl, f_out.vv, v_tube_in) }
                     };
 
@@ -1872,136 +2018,7 @@ fn evaluate_flows(
                 }
 
                 dp_tube_prev[i] = p - p_tube;
-                let t_out = table
-                    .ph_flash(p, h, table.pc)
-                    .map_err(|e| format!("PHFLSH(tube): {}", e.0))?
-                    .t;
-                let ta;
-                let tw;
-                let wa;
-                let tb;
-                let tf;
-                let wet;
-                let q_lat_tube;
-                {
-                    // Literal EVAP air/mass block: raw h_air, Colburn factor,
-                    // frost radius and q_lat iteration.
-                    let mk = match crate::knob_var!("MASSK").as_deref() {
-                        Ok("A") => k358,
-                        _ => 1.0,
-                    };
-                    let j = crate::evap::fins::colburn_j(
-                        geo.pt,
-                        geo.d_out,
-                        geo.fin_pitch,
-                        geo.fin_thick,
-                        geo.pl,
-                        geo.length,
-                        m_air_tube[i] / mk,
-                        ap.mu,
-                    );
-                    let (a, b, c, d, ql, e, g, ql_raw) = crate::evap::coil_mass::air_block_literal(
-                        geo,
-                        q_tube,
-                        t_in,
-                        t_out,
-                        t_air,
-                        w_air,
-                        m_air_tube[i],
-                        ap.cp,
-                        if crate::knob_var!("MASSK").as_deref() == Ok("B") { wang * k358 } else { wang },
-                        j,
-                        if tube == 1 { crate::knob_var!("META").ok().and_then(|v| v.parse().ok()).unwrap_or(eta) } else { eta },
-                        ua4_sum,
-                        ua2_sum,
-                        air_in.p_kpa,
-                        Some(dt_lat_state[i]),
-                    );
-                    dt_lat_state[i] = ql_raw / (m_air_tube[i] * ap.cp);
-                    ta = a;
-                    tw = g;
-                    wa = b;
-                    tb = c;
-                    tf = d;
-                    wet = e;
-                    q_lat_tube = ql;
-                }
-                if trace_tube && (crate::knob_var!("CORE_TUBE").map(|v| v == "all" || v.split(',').any(|x| x.trim().parse::<usize>().ok() == Some(tube))).unwrap_or(false) || tube == 66 || tube == 1 || tube == 31 || tube == 6) {
-                    eprintln!(
-                        "p{pass} t{tube} cp={:.5} q={q_tube:.4} ql={q_lat_tube:.4} m={:.5} wang={wang:.4} tf={:.4} eta={eta:.4} heff={h_eff:.4} href={last_href:.1} ua={last_ua:.4} tref={:.2}->{:.2} x={:.3}->{:.3} P={:.2} air={:.2}/{:.5} -> {:.2}/{:.5} tb={:.2} tf={:.2} wet={wet:.3} f={:.3}",
-                        ap.cp,
-                        m_air_tube[i],
-                        tf_eff,
-                        t_in - 273.15,
-                        t_out - 273.15,
-                        x_in,
-                        x,
-                        p,
-                        t_air - 273.15,
-                        w_air,
-                        ta - 273.15,
-                        wa,
-                        tb - 273.15,
-                        tf - 273.15,
-                        rows.f_row[row]
-                    );
-                }
-                air_out_t[i] = ta;
-                air_out_w[i] = wa;
-                computed[i] = true;
-                last_row_eval = row;
-                if f_group_mode && x_in < 0.999 {
-                    let g = row;
-                    rows.group_count[g] += 1.0;
-                    rows.group_t[g] += (ta - rows.group_t[g]) / rows.group_count[g];
-                    rows.group_w[g] += (wa - rows.group_w[g]) / rows.group_count[g];
-                    rows.group_t_in[g] += (t_air - rows.group_t_in[g]) / rows.group_count[g];
-                    rows.group_w_in[g] += (w_air - rows.group_w_in[g]) / rows.group_count[g];
-                    rows.group_ts[g] += (tb - rows.group_ts[g]) / rows.group_count[g];
-                    if wet > 0.5 {
-                        rows.group_tf_count[g] += 1.0;
-                        rows.group_tf[g] += (tf - rows.group_tf[g]) / rows.group_tf_count[g];
-                    }
-                }
-                tube_air[i] = TubeAir {
-                    t_air_in: t_air,
-                    w_air_in: w_air,
-                    t_air_out: ta,
-                    w_air_out: wa,
-                    t_surf: tb,
-                    t_fin: tf,
-                    wet,
-                };
-
-                // EVAP uses the **local** latent heat of the film
-                // (`water_props(t_surf,t_fin,...).h_fg`, 2835 kJ/kg below
-                // 0 °C) for q_lat. This is the value returned by the air/mass
-                // block, not the 2501 constant of the dashboards.
-                let q_lat = q_lat_tube.max(0.0);
-                {
-                    let dwm = m_air_tube[i] * (w_air - wa);
-                    if dwm > 1.0e-12 && q_lat > 0.0 {
-                        last_hfg = q_lat / dwm;
-                    }
-                }
-                let q_sens = q_tube - q_lat;
-                sums.q_row[row] += q_tube;
-                sums.qs_row[row] += q_sens;
-                sums.ql_row[row] += q_lat;
-                if x < 0.99999 {
-                    let wgt = if old_tsurf { 1.0 } else { m_air_tube[i] };
-                    sums.sum_tb_q[row] += wgt * tb;
-                    sums.sum_tw_q[row] += wgt * tw;
-                    sums.sum_q[row] += wgt;
-                    sums.n_q[row] += 1;
-                }
-                sums.sum_tb_wet[row] += tb * wet;
-                sums.sum_tf_wet[row] += tf * wet;
-                sums.sum_wet[row] += wet;
-                q_total += q_tube;
-                q_sensible += q_sens;
-                q_latent += q_lat;
-
+                let p_pre_bend = p;
                 // EVAP adds the return bend after each tube, including the
                 // last one: the SI.RES outlet pressure (1107,3 kPa) is
                 // lower than that of tube 1 (1110,5 kPa).
@@ -2050,7 +2067,7 @@ fn evaluate_flows(
                     // and the next one in the circuit (zero for neighbouring
                     // columns, hence zero on Coil1).
                     // `NO_LINK`: zero-length connections ("2,5-row" coil
-                    // modelled by a short row, see BATTERIE_2_5_RANGS.md).
+                    // modelled by a short row).
                     if let Some(&next_tube) = seg.tubes.get(ci + 1) {
                         let link = if crate::knob_set!("NO_LINK") {
                             0.0
@@ -2080,6 +2097,177 @@ fn evaluate_flows(
                         }
                     }
                 }
+                // The outlet temperature used for the tube surface is flashed
+                // at the pressure after the bend, i.e. the inlet of the next
+                // tube (case 145: 269,4996 K, 0,033 K below the pre-bend
+                // value). `TOUT_PREBEND`: old value.
+                let p_tout = if crate::knob_set!("TOUT_PREBEND") { p_pre_bend } else { p };
+                let t_out = table
+                    .ph_flash(p_tout, h, table.pc)
+                    .map_err(|e| format!("PHFLSH(tube): {}", e.0))?
+                    .t;
+                let ta;
+                let tw;
+                let wa;
+                let tb;
+                let tf;
+                let wet;
+                let q_lat_tube;
+                {
+                    // Literal EVAP air/mass block: raw h_air, Colburn factor,
+                    // frost radius and q_lat iteration.
+                    let mk = match crate::knob_var!("MASSK").as_deref() {
+                        Ok("A") => k358,
+                        _ => 1.0,
+                    };
+                    let j = crate::evap::fins::colburn_j(
+                        geo.pt,
+                        geo.d_out,
+                        geo.fin_pitch,
+                        geo.fin_thick,
+                        geo.pl,
+                        geo.length,
+                        m_air_tube[i] / mk,
+                        ap.mu,
+                    );
+                    let (a, b, c, d, ql, e, g, ql_raw) = crate::evap::coil_mass::air_block_literal(
+                        geo,
+                        q_tube,
+                        t_in,
+                        t_out,
+                        t_air,
+                        w_air,
+                        m_air_tube[i],
+                        ap.cp,
+                        if crate::knob_var!("MASSK").as_deref() == Ok("B") { wang * k358 } else { wang },
+                        j,
+                        if tube == 1 { crate::knob_var!("META").ok().and_then(|v| v.parse().ok()).unwrap_or(eta) } else { eta },
+                        ua4_sum,
+                        ua2_sum,
+                        air_in.p_kpa,
+                        Some(dt_lat_state[i]),
+                    );
+                    dt_lat_state[i] = ql_raw / (m_air_tube[i] * ap.cp);
+                    if crate::knob_set!("TSB_TRACE") {
+                        eprintln!("TSB {pass} {tube} {c} {t_in} {t_out} {ua4_sum} {ua2_sum} {q_tube} {x_in} {x} {t_air} {w_air}");
+                    }
+                    ta = a;
+                    tw = g;
+                    wa = b;
+                    tb = c;
+                    tf = d;
+                    wet = e;
+                    q_lat_tube = ql;
+                }
+                if trace_tube && (crate::knob_var!("CORE_TUBE").map(|v| v == "all" || v.split(',').any(|x| x.trim().parse::<usize>().ok() == Some(tube))).unwrap_or(false) || tube == 66 || tube == 1 || tube == 31 || tube == 6) {
+                    eprintln!(
+                        "p{pass} t{tube} cp={:.5} q={q_tube:.4} ql={q_lat_tube:.4} m={:.5} wang={wang:.4} tf={:.4} eta={eta:.4} heff={h_eff:.4} href={last_href:.1} ua={last_ua:.4} tref={:.2}->{:.2} x={:.3}->{:.3} P={:.2} air={:.2}/{:.5} -> {:.2}/{:.5} tb={:.2} tf={:.2} wet={wet:.3} f={:.3}",
+                        ap.cp,
+                        m_air_tube[i],
+                        tf_eff,
+                        t_in - 273.15,
+                        t_out - 273.15,
+                        x_in,
+                        x,
+                        p,
+                        t_air - 273.15,
+                        w_air,
+                        ta - 273.15,
+                        wa,
+                        tb - 273.15,
+                        tf - 273.15,
+                        rows.f_row[row]
+                    );
+                }
+                air_out_t[i] = ta;
+                air_out_w[i] = wa;
+                if crate::knob_set!("AIR_DUMP") {
+                    eprintln!("AIR {pass} {tube} {t_air} {w_air} {ta} {wa}");
+                }
+                computed[i] = true;
+                last_row_eval = row;
+                if f_group_mode && x_in < 0.999 {
+                    let g = row;
+                    rows.group_count[g] += 1.0;
+                    rows.group_t[g] += (ta - rows.group_t[g]) / rows.group_count[g];
+                    rows.group_w[g] += (wa - rows.group_w[g]) / rows.group_count[g];
+                    rows.group_t_in[g] += (t_air - rows.group_t_in[g]) / rows.group_count[g];
+                    rows.group_w_in[g] += (w_air - rows.group_w_in[g]) / rows.group_count[g];
+                    rows.group_ts[g] += (tb - rows.group_ts[g]) / rows.group_count[g];
+                    if wet > 0.5 {
+                        rows.group_tf_count[g] += 1.0;
+                        rows.group_tf[g] += (tf - rows.group_tf[g]) / rows.group_tf_count[g];
+                    }
+                }
+                tube_air[i] = TubeAir {
+                    t_air_in: t_air,
+                    w_air_in: w_air,
+                    t_air_out: ta,
+                    w_air_out: wa,
+                    t_surf: tb,
+                    t_fin: tf,
+                    wet,
+                };
+
+                // EVAP uses the **local** latent heat of the film
+                // (`water_props(t_surf,t_fin,...).h_fg`, 2835 kJ/kg below
+                // 0 °C) for q_lat. This is the value returned by the air/mass
+                // block, not the 2501 constant of the dashboards.
+                let q_lat = q_lat_tube.max(0.0);
+                if crate::knob_set!("OLD_HFG") {
+                    let dwm = m_air_tube[i] * (w_air - wa);
+                    if dwm > 1.0e-12 && q_lat > 0.0 {
+                        last_hfg = q_lat / dwm;
+                    }
+                } else {
+                    // EVAP evaluates the water properties (h_fg) for every
+                    // tube with air flow, dry or superheated included, at
+                    // the tube surface temperature: the coil latent uses the
+                    // h_fg of the last tube computed (case 148: 2498,6 kJ/kg
+                    // at 274,58 K).
+                    last_hfg = crate::evap::water::water_props(tb, tf, 0.0, w_air).h_fg;
+                }
+                if crate::knob_set!("HFG_TRACE") {
+                    eprintln!("HFG {pass} {tube} {last_hfg} {tb} {tf} {wet} {x}");
+                }
+                let q_sens = q_tube - q_lat;
+                sums.q_row[row] += q_tube;
+                sums.qs_row[row] += q_sens;
+                sums.ql_row[row] += q_lat;
+                {
+                    // EVAP: n ← n+1 for every tube; a two-phase tube
+                    // (x < 0,99999 f32) updates the mean with weight 1/n.
+                    let n_new = sums.run_n[row] + 1.0;
+                    if crate::knob_set!("TSURF_TRACE") {
+                        eprintln!("TSURF {pass} {} {tube} {tb} {tw} {x}", row + 1);
+                    }
+                    if x < f32c(0.99999) {
+                        if sums.n_q[row] == 0 {
+                            sums.run_ts[row] = tb;
+                            sums.run_tw[row] = tw;
+                        } else {
+                            let a = 1.0 / n_new;
+                            let b = sums.run_n[row] * a;
+                            sums.run_ts[row] = sums.run_ts[row] * b + tb * a;
+                            sums.run_tw[row] = b * sums.run_tw[row] + a * tw;
+                        }
+                    }
+                    sums.run_n[row] = n_new;
+                }
+                if x < 0.99999 {
+                    let wgt = if old_tsurf { 1.0 } else { m_air_tube[i] };
+                    sums.sum_tb_q[row] += wgt * tb;
+                    sums.sum_tw_q[row] += wgt * tw;
+                    sums.sum_q[row] += wgt;
+                    sums.n_q[row] += 1;
+                }
+                sums.sum_tb_wet[row] += tb * wet;
+                sums.sum_tf_wet[row] += tf * wet;
+                sums.sum_wet[row] += wet;
+                q_total += q_tube;
+                q_sensible += q_sens;
+                q_latent += q_lat;
+
                 if crate::knob_set!("TUBE_DUMP") {
                     eprintln!(
                         "TUBE {pass} {tube} {p_tube} {p} {x_in} {x} {} {} {q_tube} {} {} {}",
@@ -2140,6 +2328,9 @@ fn evaluate_flows(
             } else {
                 0.0
             };
+            if crate::knob_set!("AIR_DUMP") {
+                eprintln!("FTUBE {pass} {} f={:.5} t_air={t_air:.3} w={w_air:.5} t_surf={t_surf:.3} x_out={:.4}", i + 1, f_tube[i], tubes[i].3);
+            }
         }
 
         post_process_rows(
@@ -2166,9 +2357,14 @@ fn evaluate_flows(
             },
         );
 
-        let h_in_kj = {
+        // Inlet enthalpy of the pass stop test: the coil inlet enthalpy,
+        // i.e. the (P, mass quality) flash (same as the
+        // circuit inlet); identical to the linear molar form for a pure fluid.
+        let h_in_kj = if crate::knob_set!("STOP_H_IN_MOLAR") {
             let sat = table.bblpth(p_in, true).map_err(|e| format!("BBLPTH: {}", e.0))?;
             (sat.h + x_inlet * (table.bblpth(p_in, false).map_err(|e| e.0)?.h - sat.h)) / table.mm
+        } else {
+            table.pq_flash(p_in, x_inlet, table.pc).map_err(|e| format!("PQFLSH(entrée): {}", e.0))?.h / table.mm
         };
         let pbar_stop = stop.update(pass, p_in, h_in_kj, table.mm, &circuits, &m_circuit, &p_out_circ, &h_out_tube);
         m_circuit_last.clone_from(&m_circuit);
@@ -2237,6 +2433,15 @@ fn evaluate_flows(
         let mut st = st.borrow_mut();
         if st.0 {
             st.1 = Some(m_circuit.clone());
+            ROW_STATE.with(|r| {
+                *r.borrow_mut() = Some(RowCarry {
+                    f_row: rows.f_row.clone(),
+                    delta_row: rows.delta_row.clone(),
+                    k_film_row: rows.k_film_row.clone(),
+                    dt_lat: dt_lat_state.clone(),
+                    dp_tube: dp_tube_prev.clone(),
+                })
+            });
         }
     });
     let (t_ref_out, x_out, h_out_mix) =
@@ -2572,11 +2777,11 @@ mod tests {
     }
 
     #[test]
-    fn air_htc_4row_correction() {
-        assert_eq!(air_htc_row_factor(1), 1.0);
-        assert_eq!(air_htc_row_factor(3), 1.0);
-        assert_eq!(air_htc_row_factor(4), 0.975);
-        assert_eq!(air_htc_row_factor(5), 1.0);
+    fn air_htc_no_row_correction_by_default() {
+        // The 4-row factor 0,975 is off unless `ROW4_HTC` is set.
+        for n in 1..=6 {
+            assert_eq!(air_htc_row_factor(n), 1.0);
+        }
     }
 
     #[test]

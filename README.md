@@ -26,8 +26,7 @@ split, capacities, pressure drops and outlet conditions.
 - **Two-phase correlations**: Jung-Didion (EVAP default) or Kattan-Thome-Favrat.
 - **Web interface**: coil editor with circuit drawing, operating point,
   variable sweeps on all cores, tube-by-tube maps and profiles, `.DAT` and
-  `SI.RES` export. Everything runs locally in the browser; the fast mode is
-  on by default and can be turned off for the converged circuit flow split.
+  `SI.RES` export. Everything runs locally in the browser.
 
 ## Accuracy
 
@@ -36,8 +35,8 @@ Validated against EVAP-COND 5.0 on a design of experiments of 330 cases
 
 | Comparison | Cases | Mean deviation on Q | 95th percentile |
 |---|---:|---:|---:|
-| Imposed inlet pressure and flow rate (option 5) | 252 | 0.09 % | 0.37 % |
-| Full solve on outlet Tsat and superheat (option 3) | 244 | 0.55 % | 1.95 % |
+| Imposed inlet pressure and flow rate (option 5) | 252 | 0.04 % | 0.12 % |
+| Full solve on outlet Tsat and superheat (option 3) | 253 | 0.15 % | 0.54 % |
 
 The larger deviations of full solves come from a few ill-conditioned cases
 where the superheat is very sensitive to the flow rate.
@@ -70,9 +69,10 @@ Environment switches:
 
 - `FLUID=R410A` picks a table from `data/fluids/` when the case has no
   `TABLE/table.evp`;
-- `BAL_FAST=1` enables the fast mode (one coil evaluation per solver step
-  instead of the converged circuit flow redistribution): about 6 to 10 times
-  faster, 0.57 % instead of 0.55 % mean deviation on full solves.
+- like EVAP, the coil is evaluated once per solver step, the circuit flows
+  being rebalanced between passes; `FRACT2_OUTER=1` restores the former
+  converged circuit flow redistribution (about 6 to 10 times slower).
+  `BAL_FAST=1` (fast mode) now gives the same result as the default.
 
 `examples/evap-cond/HX/` holds the sample coils and operating points shipped
 with EVAP-COND (`EVAP1n` … `EVAP8n`, `EVAPtut`); copy one pair to

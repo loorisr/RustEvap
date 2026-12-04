@@ -106,3 +106,49 @@ pub fn cvcp_with_phi0(t: f64, rho: f64, phi0_20: f64) -> (f64, f64) {
     let cp = ((d12 - f.p11) * (d12 - f.p11) * R) / l88 + cv;
     (cv, cp)
 }
+
+/// ∫cp0 dT [J/mol] without integration constant:
+/// R [c0 T + Σ v θ / (exp(θ/T) − 1)].
+pub fn h0_int(t: f64) -> f64 {
+    let mut s = CP0_C0 * t;
+    for &(v, th) in CP0_EXP.iter() {
+        s += v * th / ((th / t).exp() - 1.0);
+    }
+    s * R
+}
+
+/// Enthalpy [J/mol] from (T, ρ) without the reference constant:
+/// h0(T) + RT (τ φʳ_τ + δ φʳ_δ).
+pub fn h_tr_noref(t: f64, rho: f64) -> f64 {
+    let f = phir(t, rho);
+    h0_int(t) + R * t * (f.p10 + f.p01)
+}
+
+
+/// Reference constant of the REFPROP enthalpy [J/mol] (IIR reference of
+/// `R32.FLD`), fitted on two EVAP dryout enthalpies at 1159,55 kPa
+/// (DOE 194; both give 11623,2676928011 to 1e-10).
+const H_REF: f64 = 11623.2676928011;
+
+/// Enthalpy [J/mol] at (T, ρ [mol/L]) from the equation of state, as
+/// REFPROP's ENTHAL.
+pub fn h_tr(t: f64, rho: f64) -> f64 {
+    h_tr_noref(t, rho) + H_REF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EVAP dryout enthalpies (DOE 194, R32): h_g at the dew point
+    /// of the table, through the equation of state.
+    #[test]
+    fn enthalpy_matches_evap_dryout() {
+        let tb = crate::evap::table::Table::load("data/fluids/R32.evp").unwrap();
+        for (p, h_e) in [(1159.550043065134, 383.55357378918313), (1159.5575903833212, 383.5535857504844)] {
+            let d = tb.bblpth(p, false).unwrap();
+            let h = h_tr(d.t, 1.0 / d.vv) / tb.mm;
+            assert!((h - h_e).abs() < 1e-9, "{h} vs {h_e}");
+        }
+    }
+}

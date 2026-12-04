@@ -359,6 +359,26 @@ pub struct EvapSectionOut {
 /// fraction is computed and the remainder of the section is returned to
 /// the caller (superheat). `geom` describes the **whole tube** (areas,
 /// length L, row film).
+/// Whether the dryout enthalpy comes from the equation of state
+/// (REFPROP ENTHAL in EVAP), only ported for R32. `DRYOUT_H_TABLE=1`
+/// forces the table value.
+fn eos_dryout(table: &Table) -> bool {
+    table.fluid.eq_ignore_ascii_case("R32") && !crate::knob_set!("DRYOUT_H_TABLE")
+}
+
+/// Saturated vapor enthalpy (kJ/kg) used at dryout by EVAP's two-phase
+/// section: the equation of state at the dew point (T, ρ_v) of the table. The EOS value
+/// differs from the table h_g by a few 1e-3 kJ/kg, enough to put the
+/// state after the section pressure drop on the superheated side of the
+/// table (T well above T_dew, DOE 194).
+fn h_dew_dryout(table: &Table, dew: &crate::evap::table::SatP) -> f64 {
+    if eos_dryout(table) {
+        crate::evap::eos::h_tr(dew.t, 1.0 / dew.vv) / table.mm
+    } else {
+        dew.h / table.mm
+    }
+}
+
 pub fn two_phase_evap(
     table: &Table,
     inp: &EvapSectionIn,
@@ -386,13 +406,31 @@ pub fn two_phase_evap(
             inp.h_air,
         )
     };
-    let h_2ph = |xa: f64, xb: f64, len: f64| -> Result<f64, String> {
+    // Thome flux: heat of the previous iteration (kW) over the area of the
+    // whole tube (EVAP: q=0.952 kW/m² for a 0.222 m section). Deriving it
+    // from Δx·h_fg instead gives the same value except at the iteration
+    // that follows the forcing of x_out to 0.8 (section crossing x = 0.8):
+    // Δx = 0.02 there, and h_ref was 18 % low on DOE 283 (section Q −4 %).
+    // `THOME_DX_FLUX=1` restores it.
+    let thome_dx = crate::knob_set!("THOME_DX_FLUX");
+    let a_tube = std::f64::consts::PI * geom.d * geom.length.max(1.0e-12);
+    let h_2ph = |xa: f64, xb: f64, len: f64, q_prev: f64| -> Result<f64, String> {
         let (h, _) = if geom.htc == 2 {
-            // The Cooper flux is evaluated over the total tube length
-            // (EVAP: q=0.952 kW/m² for a 0.222 m section).
-            crate::evap::thome::thome(
-                table, p_avg, xa, xb, mdot, geom.d, geom.length, geom.tube_type,
-            )?
+            if thome_dx {
+                crate::evap::thome::thome(
+                    table, p_avg, xa, xb, mdot, geom.d, geom.length, geom.tube_type,
+                )?
+            } else {
+                crate::evap::thome::thome_flux(
+                    table,
+                    p_avg,
+                    0.5 * (xa + xb),
+                    mdot,
+                    geom.d,
+                    q_prev / a_tube,
+                    geom.tube_type,
+                )?
+            }
         } else {
             jung_didion_mf(
                 table,
@@ -465,7 +503,7 @@ pub fn two_phase_evap(
         let mut eps_avg = 0.0;
         for i in 1..=30 {
             n_iter = i;
-            let h = h_2ph(xin, x_out, len)?;
+            let h = h_2ph(xin, x_out, len, q)?;
             h_ref_last = h;
             ua_a = ua_tube(h);
             let ua = ua_a[4] * frac;
@@ -483,6 +521,9 @@ pub fn two_phase_evap(
             q = eps_avg * cmin * (inp.t_air - t_out.min(tin));
             h_out = q / mdot + hin;
             let f = flash(h_out)?;
+            if crate::knob_set!("SEC_TRACE") {
+                eprintln!("secA i={i} h={h:.5} ua={ua:.6} eps={eps:.6} eps_avg={eps_avg:.6} cmin={cmin:.6} t_out_prev={t_out:.4} tin={tin:.4} q={q:.6} h_out={h_out:.4} xq={:.5} t={:.4}", f.q, f.t);
+            }
             t_out = f.t;
             let xq = f.q;
             if i == 1 {
@@ -509,6 +550,9 @@ pub fn two_phase_evap(
                     } else {
                         frac_for(q1, q, tin, t08, h08 - hin, ua, c_air)
                     };
+                    if crate::knob_set!("SEC_TRACE") {
+                        eprintln!("secA split i={i} q={q:.6} q1={q1:.6} fr={fr:.5} hin={hin:.4} h08={h08:.4} tin={tin:.4} t08={t08:.4} t_out={t_out:.4} ua={ua:.6} c_air={c_air:.6}");
+                    }
                     if fr <= 1.0 {
                         f_a = fr * frac;
                         q_a = q1;
@@ -541,9 +585,9 @@ pub fn two_phase_evap(
         let len_b = geom.length * f_b;
         let c_air_b = inp.m_air * f_b * inp.cp_air;
         let s = pq(p_out, x_out.min(1.0))?;
-        // EVAP initial guess; always overwritten by the loop below.
-        #[allow(unused_assignments)]
-        let mut q =f32c(0.02) * (s.hv - s.hl) * mdot / mm;
+        // Initial heat (0.02 h_fg ṁ): Thome flux of the first evaluation,
+        // then the heat of the previous iteration.
+        let mut q = f32c(0.02) * (s.hv - s.hl) * mdot / mm;
         let dew = table
             .bblpth(p_avg, false)
             .map_err(|e| format!("BBLPTH 4cfea0: {}", e.0))?;
@@ -595,13 +639,28 @@ pub fn two_phase_evap(
                 dx = 0.0;
             }
             let xavg = 0.5 * (xin + x_out);
-            let h08 = h_2ph(x08 - 0.5 * dx, x08 + 0.5 * dx, len_b)?;
             let h = if geom.htc == 2 {
-                // Thome remains valid up to x=1: do not interpolate toward
-                // h_vap, otherwise h drops to ~0.2 and superheat is delayed
-                // (tested: the interpolation moves Q and dp away from EVAP).
-                h_2ph(xavg - 0.5 * dx, xavg + 0.5 * dx, len_b)?
+                // Thome correlation (htc option 2): Thome at x̄ below 0.98
+                // (f32 constant); above, Thome at min(x_in, 0.98)
+                // interpolated linearly toward h_vap at x = 1, the microfin
+                // factor being applied after the interpolation. Without the
+                // interpolation, the dryout fraction was 0.144 instead of
+                // 0.209 (DOE 283). `THOME_NO_DRY_INTERP=1` restores it.
+                if thome_dx || crate::knob_set!("THOME_NO_DRY_INTERP") || xavg < f32c(0.98) {
+                    h_2ph(xavg - 0.5 * dx, xavg + 0.5 * dx, len_b, q)?
+                } else {
+                    let x_t = xin.min(0.98);
+                    let (h_t, _) = crate::evap::thome::thome_flux(
+                        table, p_avg, x_t, mdot, geom.d, q / a_tube, 1,
+                    )?;
+                    let mut h = h_t - (xavg - x_t) * (h_t - h_vap) / (1.0 - x_t);
+                    if geom.tube_type == 2 {
+                        h *= crate::evap::thome::microfin_factor(g);
+                    }
+                    h
+                }
             } else {
+                let h08 = h_2ph(x08 - 0.5 * dx, x08 + 0.5 * dx, len_b, q)?;
                 h08 - (xavg - x08) * (h08 - h_vap) / (1.0 - x08)
             };
             h_ref_last = h;
@@ -650,7 +709,7 @@ pub fn two_phase_evap(
                 let dew_o = table
                     .bblpth(p_out, false)
                     .map_err(|e| format!("BBLPTH 4cfea0: {}", e.0))?;
-                let h_g = dew_o.h / mm;
+                let h_g = h_dew_dryout(table, &dew_o);
                 let q_need = mdot * (h_g - hin);
                 let fr = frac_for(q_need, q, tin, dew_o.t, h_g - hin, ua, c_air_b).clamp(0.0, 1.0);
                 f_b *= fr;
@@ -715,7 +774,27 @@ pub fn two_phase_evap(
         let dew = table
             .bblpth(p_new, false)
             .map_err(|e| format!("BBLPTH fin 4cfea0: {}", e.0))?;
-        (dew.h / mm, 1.0, dew.t)
+        // EVAP ends the two-phase section with a (P_new, h_out) flash and
+        // the caller starts the superheated
+        // remainder of the tube at that temperature. Just above the dew
+        // line, the table interpolation gives a temperature well above
+        // T_dew (DOE 194: h_g(P) − h_g(P_new) = 0,003 kJ/kg → 286,352 K
+        // for T_dew 284,719 K in EVAP). We keep x = 1 and h_g(P_new)
+        // (case 226) but take that temperature when the state is
+        // superheated. `DRYOUT_T_DEW=1` restores T_dew.
+        let t = if crate::knob_set!("DRYOUT_T_DEW") {
+            dew.t
+        } else {
+                match table.ph_flash(p_new, h_out * mm, pc) {
+                Ok(f) if f.q >= 1.0 && f.t.is_finite() => f.t,
+                _ => dew.t,
+            }
+        };
+        // h_out: EVAP keeps the dryout enthalpy (h_g at the section
+        // pressure, from the equation of state for R32); the table h_g at
+        // P_new is kept for the other fluids (no EOS ported).
+        let h_keep = if eos_dryout(table) { h_out } else { dew.h / mm };
+        (h_keep, 1.0, t)
     } else {
         let f = table
             .ph_flash(p_new, h_out * mm, pc)
@@ -915,6 +994,10 @@ pub fn supht(
     let mut n_iter = 0;
     let mut cp_prev = 0.0;
     let mut h_prev = h_in;
+    // Mean viscosity of the last iteration and vapor volume of the last
+    // (P, h_out) flash: the inputs of EVAP's superheated pressure drop.
+    let mut mu_dp = f64::NAN;
+    let mut vv_dp = f64::NAN;
 
     for iter in 1..=400 {
         n_iter = iter;
@@ -938,6 +1021,7 @@ pub fn supht(
         }
         let cp_avg = cp_sum / n as f64;
         let mu_avg = mu_sum / (nsub + 1) as f64;
+        mu_dp = mu_avg;
         let k_avg = k_sum / (nsub + 1) as f64;
         let cp_use = if iter < 11 {
             cp_avg
@@ -987,6 +1071,7 @@ pub fn supht(
             .ph_flash(p, h_out * table.mm, table.pc)
             .map_err(|e| format!("PHFLSH(h={h_out:.1},p={p:.1}): {}", e.0))?;
         t_out = f.t;
+        vv_dp = f.vv;
         let dh = (h_new - h_prev).abs();
         h_prev = h_new;
         if dh < 0.002 {
@@ -995,16 +1080,27 @@ pub fn supht(
     }
 
     let g = mdot / (0.25 * std::f64::consts::PI * geom.d * geom.d);
-    let (_, mu, _) = cp_at(table, p, t_out)?;
+    // EVAP evaluates the superheated pressure drop with the mean viscosity
+    // of the last iteration and the vapor volume returned by the (P, h_out)
+    // flash, not the state at T_out: checked on DOE 246 (30 sections,
+    // 0,0697-0,4601 kPa) to 1e-6. The volume at T_out gave a
+    // pressure drop up to 7 % too high in long superheated circuits.
+    // `SUPHT_DP_TOUT=1` restores the former evaluation.
+    let (mu, v_out) = if crate::knob_set!("SUPHT_DP_TOUT") || !(mu_dp.is_finite() && vv_dp.is_finite() && vv_dp > 0.0) {
+        let (_, mu, _) = cp_at(table, p, t_out)?;
+        let v = match table.tp_flash(t_out, p, table.pc) {
+            Ok(f) => f.v,
+            Err(_) => table
+                .bblpth(p, false)
+                .map(|s| s.vv)
+                .map_err(|e| format!("BBLPTH: {}", e.0))?,
+        };
+        (mu, v)
+    } else {
+        (mu_dp, vv_dp)
+    };
     let re = g * geom.d / mu;
     let fric = 0.079 * re.powf(-0.25);
-    let v_out = match table.tp_flash(t_out, p, table.pc) {
-        Ok(f) => f.v,
-        Err(_) => table
-            .bblpth(p, false)
-            .map(|s| s.vv)
-            .map_err(|e| format!("BBLPTH: {}", e.0))?,
-    };
     let rho = table.mm / v_out;
     let dp = 4.0 * fric * geom.length * g * g / (2.0 * rho * geom.d) / 1000.0
         * crate::evap::refrig::single_phase_groove_mult(geom.d, geom.tube_type);

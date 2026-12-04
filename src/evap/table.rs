@@ -22,6 +22,9 @@ pub struct Table {
     pub mm: f64,
     /// Molar masses of the constituents of a mixture (empty: pure fluid or unknown); used for the mass quality.
     pub comp_mm: Vec<f64>,
+    /// Per-constituent nucleate boiling constants of the Jung-Didion
+    /// mixture branch (computed by REFPROP at EVAP start-up; file order). Empty when `comp_mm` is.
+    pub comp_jung_c: Vec<f64>,
     /// Pc of constituent no. 1 of a mixture (kPa); `pc` otherwise.
     pub pc_key: f64,
     /// Critical pressure (kPa).
@@ -166,6 +169,33 @@ fn fluid_known(name: &str) -> bool {
 
 /// Molar masses of the constituents (file order) of the known mixtures, checked against the
 /// mixture molar mass; empty if the fluid is pure or unknown.
+/// Per-constituent constants `C_i` of the Jung-Didion mixture branch
+/// as used by EVAP for every supported mixture.
+/// The nucleate term is `N (q/T)^0,745 / Σ(x_l,i / C_i) / F²`.
+fn blend_jung_c(fluid: &str) -> Vec<f64> {
+    const R32: f64 = 19.51534321529502;
+    const R125: f64 = 33.213295858745326;
+    const R134A: f64 = 18.641224149458996;
+    const R143A: f64 = 26.371757219949462;
+    const R1234YF: f64 = 20.48477126533788;
+    const R1234ZE: f64 = 17.063517083915812;
+    const R152A: f64 = 14.767915675590057;
+    const R600: f64 = 10.520996482315926;
+    match fluid.to_ascii_uppercase().as_str() {
+        "R454B" => vec![R32, R1234YF],
+        "R452B" => vec![R32, R125, R1234YF],
+        "R407C" => vec![R32, R125, R134A],
+        "R404A" => vec![R125, R134A, R143A],
+        "R410A" => vec![R32, R125],
+        "R507A" => vec![R125, R143A],
+        "R513A" => vec![R1234YF, R134A],
+        "R450A" => vec![R134A, R1234ZE],
+        "R444A" => vec![R32, R152A, R1234ZE],
+        "R446A" => vec![R32, R1234ZE, R600],
+        _ => Vec::new(),
+    }
+}
+
 fn blend_molar_masses(fluid: &str, comp: &[String], mm: f64) -> Vec<f64> {
     const R32: f64 = 52.024;
     const R125: f64 = 120.022;
@@ -247,10 +277,13 @@ impl Table {
         let nh: usize = h2[3].parse().map_err(|e| format!("nh: {e} h2={h2:?}"))?;
         let n = (np + 2) * NJ;
         let comp_mm = blend_molar_masses(&fluid, &comp_line, mm);
+        let comp_jung_c = if comp_mm.is_empty() { Vec::new() } else { blend_jung_c(&fluid) };
         let pc_key = match fluid.to_ascii_uppercase().as_str() {
-            "R454B" | "R452B" | "R407C" | "R410A" => 5782.0,
+            // Pc of the first constituent (value used by EVAP).
+            "R454B" | "R452B" | "R407C" | "R410A" | "R444A" | "R446A" => 5782.0,
             "R404A" | "R507A" => 3617.7,
             "R513A" => 3382.2,
+            "R450A" => 4059.28,
             _ => pc,
         };
         let mut tb = Table {
@@ -258,6 +291,7 @@ impl Table {
             fluid,
             mm,
             comp_mm,
+            comp_jung_c,
             pc_key,
             pc,
             tc,
@@ -1405,3 +1439,4 @@ impl Table {
         (ml, mv)
     }
 }
+

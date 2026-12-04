@@ -886,8 +886,11 @@ fn solve(
     let mut x_in_out = opc.x_in;
     let (run, coil) = match opc.mode {
         1 | 3 => {
-            // Group states (NUP): row wet fraction (EVAP).
-            let _group = crate::evap::core::GroupModeGuard::begin();
+            // Group states (NUP): row wet fraction (EVAP). Only used as a
+            // trajectory aid for long serpentine circuits; the tube heat
+            // transfer itself uses the per-tube wet fraction.
+            let _group = crate::evap::core::group_states_for(geo)
+                .then(crate::evap::core::GroupModeGuard::begin);
             let tsat_out = match (opc.t_sat_out_c, opc.p_out_kpa) {
                 (Some(t), _) => t,
                 (None, Some(p)) => {

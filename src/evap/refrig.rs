@@ -175,15 +175,35 @@ pub fn jung_didion_mf(
                 * pr_l.powf(0.533)
                 * (cfg.k_l / db)
                 * n;
-            let fmix = if table.comp_mm.is_empty() || crate::knob_set!("NO_FMIX") {
-                1.0
-            } else {
-                match table.pq_flash(p, xbar.clamp(1.0e-4, 0.9999), table.pc) {
-                    Ok(fl) => mixture_factor(fl.xl[0], fl.xv[0], p / table.pc_key),
-                    Err(_) => 1.0,
-                }
+            if table.comp_mm.is_empty() || crate::knob_set!("NO_FMIX") {
+                return conv + nucl;
+            }
+            let fl = match table.pq_flash(p, xbar.clamp(1.0e-4, 0.9999), table.pc) {
+                Ok(fl) => fl,
+                Err(_) => return conv + nucl,
             };
-            conv + nucl / (fmix * fmix)
+            let fmix = mixture_factor(fl.xl[0], fl.xv[0], p / table.pc_key);
+            if table.comp_jung_c.is_empty() || crate::knob_set!("JUNG_MIX_OLD") {
+                return conv + nucl / (fmix * fmix);
+            }
+            // Mixture branch of EVAP's Jung-Didion correlation:
+            // convective term × (1 − 0,35 Δ^1,56), Δ = |y − x| of the key
+            // constituant; nucleate term N (q/T)^0,745 / Σ(x_l,i / C_i) / F²
+            // (ideal mixture coefficient of the pure-constituent constants
+            // C_i, no Stephan-Abdelsalam property group). On R404A
+            // (DOE 212): h 1,66335 for EVAP's 1,66347 (pure-fluid form: 1,959).
+            let n_c = table.comp_jung_c.len();
+            let mut s = 0.0;
+            let mut sum_x = 0.0;
+            for (i, c) in table.comp_jung_c.iter().enumerate() {
+                let xi = if i + 1 < n_c { fl.xl[i] } else { 1.0 - sum_x };
+                sum_x += xi;
+                s += xi / c;
+            }
+            let dk = (fl.xv[0] - fl.xl[0]).abs();
+            let conv_mix = conv * (1.0 - f32c(0.35) * dk.powf(f32c(1.56)));
+            let nucl_mix = n * (q / cfg.t).powf(f32c(0.745)) / s / fmix / fmix;
+            conv_mix + nucl_mix
         }
     };
 

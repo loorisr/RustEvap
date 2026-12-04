@@ -127,7 +127,7 @@
             </select>
           </label>
         </div>
-        <div class="checks"><label title="One coil evaluation per solver step, without EVAP's outer flow-redistribution loop (FRACT2). About 6 to 10 times faster. On the 330-case DOE: identical with imposed pressure and flow, mean gap to EVAP 0.55 % to 0.57 % in full solves; a few ill-conditioned cases move more."><input type="checkbox" name="fast" checked> Fast mode (single FRACT2 evaluation, ≈ 6× faster)</label></div>
+        <div class="checks"><label title="One coil evaluation per solver step. The engine now does this by default, as EVAP does (circuit flows rebalanced between passes), so this switch no longer changes the result."><input type="checkbox" name="fast" checked> Fast mode (single FRACT2 evaluation)</label></div>
         <p class="hint" id="coil-hint"></p>
         <div class="actions">
           <button type="submit" class="primary" id="btn-calc">Compute</button>
@@ -172,9 +172,9 @@
             </select>
           </label>
           <label>Sections / tube<input id="sw-sec" type="number" step="1" min="1" max="20"></label>
-          <label title="One coil evaluation per solver step, without EVAP's outer flow-redistribution loop (FRACT2). About 6 to 10 times faster. On the 330-case DOE: identical with imposed pressure and flow, mean gap to EVAP 0.55 % to 0.57 % in full solves; a few ill-conditioned cases move more.">Fast mode
+          <label title="One coil evaluation per solver step. The engine now does this by default, as EVAP does (circuit flows rebalanced between passes), so this switch no longer changes the result.">Fast mode
             <select id="sw-fast">
-              <option value="1">On (≈ 6× faster)</option>
+              <option value="1">On</option>
               <option value="0">Off (EVAP FRACT2 loop)</option>
             </select>
           </label>

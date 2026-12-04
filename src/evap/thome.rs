@@ -61,12 +61,28 @@ pub fn thome(
 ) -> Result<(f64, f64), String> {
     let x_bar = (0.5 * (x_in + x_out)).clamp(1.0e-6, 1.0 - 1.0e-6);
     let cfg = TwoPhaseProps::at(table, p, x_bar)?;
-
-    let area = 0.25 * PI * d * d;
-    let g = mdot / area;
     let dx = (x_out - x_in).abs();
     // Average wall heat flux of the section, kW/m².
     let q = cfg.h_fg * mdot * dx / (PI * d * length.max(1.0e-12));
+    thome_flux(table, p, x_bar, mdot, d, q, tube_type)
+}
+
+/// [`thome`] at a quality `x` and an imposed wall heat flux `q` (kW/m²):
+/// the form used by EVAP's two-phase section, which passes the heat of the
+/// previous iteration over the tube area (branches A and B).
+pub fn thome_flux(
+    table: &Table,
+    p: f64,
+    x: f64,
+    mdot: f64,
+    d: f64,
+    q: f64,
+    tube_type: i32,
+) -> Result<(f64, f64), String> {
+    let x_bar = x.clamp(1.0e-6, 1.0 - 1.0e-6);
+    let cfg = TwoPhaseProps::at(table, p, x_bar)?;
+    let area = 0.25 * PI * d * d;
+    let g = mdot / area;
 
     let cfg_at = |xx: f64| TwoPhaseProps::at(table, p, xx);
     let mut h = local_h(&cfg_at, &cfg, p, x_bar, g, q, d, table.mm, table.pc);
@@ -74,7 +90,7 @@ pub fn thome(
     // Microfin factor applied by the EVAP caller, after the
     // correlation (1.9 (G/350)^-0.32).
     if tube_type == 2 {
-        h *= (g / 350.0).powf(-0.32) * 1.9;
+        h *= microfin_factor(g);
     }
 
     let xtt = ((1.0 - x_bar) / x_bar).powf(0.9)
@@ -82,6 +98,12 @@ pub fn thome(
         * (cfg.mu_l / cfg.mu_v).powf(0.1);
 
     Ok((h, xtt))
+}
+
+/// Microfin factor applied by EVAP to the Thome coefficient:
+/// `1.9 (G/350)^-0.32`.
+pub fn microfin_factor(g: f64) -> f64 {
+    (g / 350.0).powf(-0.32) * 1.9
 }
 
 /// Correlation body for a local quality and heat flux.
