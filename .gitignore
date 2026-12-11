@@ -1,0 +1,9 @@
+/target/
+/web/pkg/
+/web/data/
+Results/
+__pycache__/
+*.pyc
+.DS_Store
+*.low.evp
+!data/fluids/R32.low.evp

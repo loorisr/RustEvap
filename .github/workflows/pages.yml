@@ -1,0 +1,65 @@
+name: Pages
+
+# Publishes only the web/ folder (static interface + WASM module).
+# The engine is built in CI by build_web.sh; nothing else of the repository is published.
+
+# Runs on every push to main that changes the site, the engine or the
+# fluid tables; can also be started by hand (Actions tab → Pages → Run workflow).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'src/**'
+      - 'evap-wasm/**'
+      - 'data/fluids/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build_web.sh'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Same version as Cargo.lock (wasm-bindgen 0.2.130): the CLI must match the crate.
+      - name: Install wasm-bindgen-cli
+        run: |
+          if ! command -v wasm-bindgen >/dev/null || [ "$(wasm-bindgen --version | awk '{print $2}')" != "0.2.130" ]; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          fi
+
+      - name: Build web/ (WASM + data)
+        run: ./build_web.sh
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

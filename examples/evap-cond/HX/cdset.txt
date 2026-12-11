@@ -1,0 +1,5 @@
+HTC evaporation correlation    ,2	!1=Travis, 2=Shah, 3=Hajal/Thome/Cavallini
+0=N, 1=Y for airflow adjust.   ,1
+Number of sections in a tube   ,1
+
+File cdset.txt set control values for the COND

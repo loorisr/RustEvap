@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RustEvap</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232a6fdb'/%3E%3Cg fill='%23fff'%3E%3Ccircle cx='10' cy='9' r='3'/%3E%3Ccircle cx='22' cy='14' r='3'/%3E%3Ccircle cx='10' cy='19' r='3'/%3E%3Ccircle cx='22' cy='24' r='3'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <div>
+      <h1>RustEvap</h1>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="coil" aria-controls="tab-coil" class="active">Coil</button>
+    <button role="tab" data-tab="point" aria-controls="tab-point">Point</button>
+    <button role="tab" data-tab="sweep" aria-controls="tab-sweep">Sweep</button>
+    <button role="tab" data-tab="tubes" aria-controls="tab-tubes">Tubes</button>
+  </nav>
+  <div id="engine" class="engine">Loading engine…</div>
+</header>
+
+<main>
+  <!-- ===================== COIL ===================== -->
+  <section id="tab-coil" role="tabpanel" class="tab active">
+    <div class="layout-coil">
+      <div class="panel form">
+        <h2>Geometry</h2>
+        <div class="actions">
+          <label class="file-btn">Import .DAT<input type="file" id="dat-file" accept=".dat,.DAT,.txt"></label>
+          <button type="button" id="btn-dat-export">Export .DAT</button>
+          <button type="button" id="btn-dat-reset">Restore Coil1</button>
+        </div>
+        <div class="grid2" id="geo-fields"></div>
+        <div id="geo-errors" class="msgs"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Circuits</h2>
+        <div class="toolbar">
+          <div class="seg-btn" role="group" aria-label="Edit mode">
+            <button type="button" data-edit="link" class="active">Link</button>
+            <button type="button" data-edit="cut">Cut</button>
+          </div>
+          <span class="hint" id="edit-hint">Click a tube then the next tube downstream of the refrigerant.</span>
+        </div>
+        <div class="legend-line">
+          <span><i class="ring in"></i>circuit inlet</span>
+          <span><i class="ring out"></i>circuit outlet</span>
+        </div>
+        <div id="coil-edit-svg" class="svg-scroll"></div>
+      </div>
+
+      <div class="panel form">
+        <h2>Circuit list</h2>
+        <p class="hint">One circuit per line, tubes in refrigerant flow order (inlet → outlet). A split circuit has one line per outlet, repeating the common tubes.</p>
+        <textarea id="circuit-text" rows="12" spellcheck="false"></textarea>
+        <div class="actions">
+          <button type="button" id="btn-circ-apply">Apply list</button>
+        </div>
+        <div id="circ-summary" class="msgs"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== POINT ===================== -->
+  <section id="tab-point" role="tabpanel" class="tab">
+    <div class="kind-bar">
+      <div class="seg-btn" role="group" aria-label="Heat exchanger">
+        <button type="button" data-kind="evap" class="active">Evaporator</button>
+        <button type="button" data-kind="cond">Condenser</button>
+      </div>
+    </div>
+    <div id="point-evap">
+    <div class="layout-2">
+      <form id="point-form" class="panel form" autocomplete="off">
+        <h2>Evaporator operating point</h2>
+        <label>Calculation option <select name="mode" id="point-mode"></select></label>
+        <p class="hint" id="mode-hint"></p>
+
+        <h3>Air</h3>
+        <div class="grid3">
+          <label>Flow rate <span class="u">m³/h</span><input name="air_flow_m3h" type="number" step="any" value="3000" required></label>
+          <label>Temperature <span class="u">°C</span><input name="air_t_c" type="number" step="any" value="5" required></label>
+          <label>Rel. humidity <span class="u">%</span><input name="air_rh_pct" type="number" min="0" max="100" value="90" required></label>
+          <label title="Atmospheric pressure at the air inlet (&quot;Air inlet pressure&quot; in the .opc). Affects psychrometrics, and the air mass flow when the air flow adjustment is on.">Atm. pressure <span class="u">hPa</span><input name="air_p_hpa" type="number" step="any" min="500" max="1200" value="1013.25" required></label>
+        </div>
+
+        <h3>Refrigerant</h3>
+        <div class="grid3">
+          <label class="mf">Inlet Tsat <span class="u">°C</span><input name="tsat_in_c" type="number" step="any" value="-5"></label>
+          <label class="mf">Inlet pressure <span class="u">kPa</span><input name="p_in_kpa" type="number" step="any" min="0" value="720"></label>
+          <label class="mf">Outlet Tsat <span class="u">°C</span><input name="tsat_out_c" type="number" step="any" value="-5"></label>
+          <label class="mf">Outlet pressure <span class="u">kPa</span><input name="p_out_kpa" type="number" step="any" min="0" value="690"></label>
+          <label class="mf" title="Option 8: minimum superheat among the circuit outlet tubes.">Superheat <span class="u">K</span><input name="sh_k" type="number" step="any" value="5"></label>
+          <label class="mf">Outlet quality <span class="u">–</span><input name="x_out_target" type="number" step="any" min="0" max="1" value="0.95"></label>
+          <label class="mf" title="Starting value of the flow rate solver.">Initial flow <span class="u">kg/h</span><input name="mref_kgh_3" type="number" step="any" value="150"></label>
+          <label class="mf">Flow rate <span class="u">kg/h</span><input name="mref_kgh_6" type="number" step="any" value="150"></label>
+        </div>
+        <div class="grid3">
+          <label>Inlet quality <span class="u">–</span><input name="x_in" type="number" step="any" min="0" max="0.99" value="0.2"></label>
+          <label>Sections / tube<input name="n_sections" type="number" min="1" max="20" step="1" value="4"></label>
+          <label>Refrigerant fluid
+            <select name="fluid">
+              <option value="R32">R32</option>
+              <option value="R410A">R410A</option>
+              <option value="R134a">R134a</option>
+              <option value="R22">R22</option>
+              <option value="R1234yf">R1234yf</option>
+              <option value="R404A">R404A</option>
+              <option value="R407C">R407C</option>
+              <option value="R454B">R454B</option>
+              <option value="R452B">R452B</option>
+              <option value="R507A">R507A</option>
+              <option value="R513A">R513A</option>
+              <option value="R152a">R152a</option>
+              <option value="Propane">Propane (R290)</option>
+            </select>
+          </label>
+          <label>Two-phase correlation
+            <select name="htc">
+              <option value="1">Jung (EVAP default)</option>
+              <option value="2">Thome</option>
+            </select>
+          </label>
+          <label title="Air friction factor, for the air pressure drop only. Auto: plain Wang 2000, wavy Wang 1997, louver Wang-Chen-Jang 1996, lanced none when dry. Wet rows: own law for plain, lanced and louver fins, dry friction × 1.6 for wavy. The other choices force a plain-fin dry law for any fin type.">Air friction
+            <select name="air_f_corr">
+              <option value="auto">Auto (by fin type)</option>
+              <option value="wang2000">Wang, Chi &amp; Chang 2000 (plain)</option>
+              <option value="graywebb1986">Gray &amp; Webb 1986 (plain)</option>
+            </select>
+          </label>
+          <label title="Adjustment of the air friction: f' = f · c_f · (Re_Dc/1000)^n_f. In Auto, an adjustment lets the dry rows of lanced fins use Wang 2000. Not applied to the wet rows of lanced fins, nor of louver fins with a plain-fin law.">Friction adj. c_f <span class="u">–</span><input name="air_f_c" type="number" step="any" min="0" value="1"></label>
+          <label title="Adjustment of the air friction: f' = f · c_f · (Re_Dc/1000)^n_f.">Friction adj. n_f <span class="u">–</span><input name="air_f_n" type="number" step="any" value="0"></label>
+          <label class="m-solver">Solver
+            <select name="solver">
+              <option value="evap">EVAP iteration</option>
+              <option value="robust">Bisection (robust, slow)</option>
+            </select>
+          </label>
+        </div>
+        <div class="checks">
+          <label title="One coil evaluation per solver step. The engine now does this by default, as EVAP does (circuit flows rebalanced between passes), so this switch no longer changes the result."><input type="checkbox" name="fast" checked> Fast mode (single coil evaluation)</label>
+          <label title="Air flow corrected for the inlet temperature and pressure (evset.txt option). Off: the flow is used as given. Same switch and default as the condenser."><input type="checkbox" name="airflow_adjust"> Air flow adjustment</label>
+        </div>
+        <p class="hint" id="coil-hint"></p>
+        <div class="actions">
+          <button type="submit" class="primary" id="btn-calc">Compute</button>
+          <button type="button" id="btn-sires" disabled>Export SI.RES</button>
+          <button type="button" id="btn-json" disabled>Export JSON</button>
+        </div>
+      </form>
+
+      <div class="panel" id="point-result">
+        <div class="empty">Fill in the point then click <b>Compute</b>.</div>
+      </div>
+    </div>
+    </div>
+    <div id="point-cond" hidden>
+    <div class="layout-2">
+      <form id="cond-form" class="panel form" autocomplete="off">
+        <h2>Condenser operating point</h2>
+        <label>Calculation option
+          <select name="mode">
+            <optgroup label="EVAP-COND options">
+              <option value="12">12: inlet Tsat + superheat</option>
+              <option value="11">11: inlet pressure + temperature</option>
+            </optgroup>
+            <optgroup label="Interface options (flow solved)">
+              <option value="13">13: inlet Tsat + superheat, heat rejected imposed</option>
+              <option value="14">14: inlet Tsat + superheat, outlet Tsat imposed</option>
+            </optgroup>
+          </select>
+        </label>
+        <p class="hint" id="cond-mode-hint"></p>
+
+        <h3>Air</h3>
+        <div class="grid3">
+          <label>Flow rate <span class="u">m³/h</span><input name="air_flow_m3h" type="number" step="any" value="3000" required></label>
+          <label>Temperature <span class="u">°C</span><input name="air_t_c" type="number" step="any" value="35" required></label>
+          <label>Rel. humidity <span class="u">%</span><input name="air_rh_pct" type="number" min="0" max="100" value="40" required></label>
+          <label title="Atmospheric pressure at the air inlet. Affects the air mass flow when the air flow adjustment is on.">Atm. pressure <span class="u">hPa</span><input name="air_p_hpa" type="number" step="any" min="500" max="1200" value="1013.25" required></label>
+        </div>
+
+        <h3>Refrigerant</h3>
+        <div class="grid3">
+          <label class="cm" data-modes="12,13,14">Inlet Tsat <span class="u">°C</span><input name="tsat_in_c" type="number" step="any" value="48"></label>
+          <label class="cm" data-modes="12,13,14">Inlet superheat <span class="u">K</span><input name="sh_k" type="number" step="any" min="0" value="25"></label>
+          <label class="cm" data-modes="13" title="Heat rejected to the air: the refrigerant flow is searched to reach it.">Heat rejected <span class="u">kW</span><input name="q_target_kw" type="number" step="any" min="0" value="10"></label>
+          <label class="cm" data-modes="14" title="Saturation (dew) temperature at the outlet pressure: sets the refrigerant pressure drop; the flow is searched to reach it.">Outlet Tsat <span class="u">°C</span><input name="tsat_out_c" type="number" step="any" value="47.95"></label>
+          <label class="cm" data-modes="11">Inlet pressure <span class="u">kPa</span><input name="p_in_kpa" type="number" step="any" min="0" value="2900"></label>
+          <label class="cm" data-modes="11">Inlet temperature <span class="u">°C</span><input name="t_in_c" type="number" step="any" value="75"></label>
+          <label title="Imposed flow, or starting value when the flow is solved (subcooling iteration, options 13 and 14).">Flow rate <span class="u">kg/h</span><input name="mref_kgh" type="number" step="any" min="0" value="150"></label>
+          <label class="sc">Target subcooling <span class="u">K</span><input name="subcooling_k" type="number" step="any" min="0" value="5"></label>
+        </div>
+        <div class="checks">
+          <label class="cm" data-modes="11,12" title="EVAP-COND option: the refrigerant flow is adjusted until the outlet reaches the target subcooling."><input type="checkbox" name="iterate_subcooling" checked> Iterate the flow on the subcooling</label>
+          <label class="sc" title="Off: EVAP-COND's iteration, which stops within about a quarter of a kelvin of the target (or earlier at low flow). On: the flow is searched until the subcooling matches the target."><input type="checkbox" name="exact_subcooling"> Exact subcooling (precise flow search)</label>
+          <label title="Air flow corrected for the inlet temperature and pressure (cdset.txt option). Off: the flow is used as given. Same switch and default as the evaporator."><input type="checkbox" name="airflow_adjust"> Air flow adjustment</label>
+        </div>
+        <div class="grid3">
+          <label>Refrigerant fluid
+            <select name="fluid">
+              <option value="R32">R32</option>
+              <option value="R410A">R410A</option>
+              <option value="R134a">R134a</option>
+              <option value="R22">R22</option>
+              <option value="R1234yf">R1234yf</option>
+              <option value="R404A">R404A</option>
+              <option value="R407C">R407C</option>
+              <option value="R454B">R454B</option>
+              <option value="R452B">R452B</option>
+              <option value="R507A">R507A</option>
+              <option value="R513A">R513A</option>
+              <option value="R152a">R152a</option>
+              <option value="Propane">Propane (R290)</option>
+            </select>
+          </label>
+          <label>Condensation correlation
+            <select name="corr">
+              <option value="1">Traviss</option>
+              <option value="2" selected>Shah (EVAP-COND default)</option>
+              <option value="3">Thome - El Hajal - Cavallini</option>
+            </select>
+          </label>
+          <label>Sections / tube<input name="n_sections" type="number" min="1" max="20" step="1" value="1"></label>
+        </div>
+        <p class="hint" id="cond-coil-hint"></p>
+        <div class="actions">
+          <button type="submit" class="primary" id="btn-cond-calc">Compute</button>
+          <button type="button" id="btn-cond-sires" disabled>Export SI.RES</button>
+          <button type="button" id="btn-cond-json" disabled>Export JSON</button>
+        </div>
+      </form>
+
+      <div class="panel" id="cond-result">
+        <div class="empty">Fill in the point then click <b>Compute</b>.</div>
+      </div>
+    </div>
+
+    </div>
+  </section>
+
+  <!-- ===================== SWEEP ===================== -->
+  <section id="tab-sweep" role="tabpanel" class="tab">
+    <div class="layout-2">
+      <div class="panel form">
+        <h2>Sweep a variable</h2>
+        <label>Calculation option <select id="sw-mode"></select></label>
+        <p class="hint" id="sw-mode-hint"></p>
+
+        <h3>Swept variable</h3>
+        <label>Variable <select id="sw-var"></select></label>
+        <div class="grid3">
+          <label>From <span class="u" id="sw-unit"></span><input id="sw-from" type="number" step="any"></label>
+          <label>To<input id="sw-to" type="number" step="any"></label>
+          <label>Step<input id="sw-step" type="number" step="any" min="0"></label>
+        </div>
+        <p class="hint" id="sw-npts"></p>
+
+        <h3>Other (fixed) inputs</h3>
+        <div class="grid3" id="sw-fixed"></div>
+        <div class="actions">
+          <button type="button" id="btn-sw-current">Copy values from the Point tab (both sides)</button>
+        </div>
+        <div class="grid2">
+          <label>Solver
+            <select id="sw-solver">
+              <option value="evap">EVAP iteration</option>
+              <option value="robust">Bisection</option>
+            </select>
+          </label>
+          <label>Sections / tube<input id="sw-sec" type="number" step="1" min="1" max="20"></label>
+          <label title="One coil evaluation per solver step. The engine now does this by default, as EVAP does (circuit flows rebalanced between passes), so this switch no longer changes the result.">Fast mode
+            <select id="sw-fast">
+              <option value="1">On</option>
+              <option value="0">Off (outer flow-split loop)</option>
+            </select>
+          </label>
+          <label>Two-phase correlation
+            <select id="sw-htc">
+              <option value="1">Jung</option>
+              <option value="2">Thome</option>
+            </select>
+          </label>
+          <label>Condensation correlation
+            <select id="sw-corr">
+              <option value="1">Traviss</option>
+              <option value="2">Shah</option>
+              <option value="3">Thome - El Hajal - Cavallini</option>
+            </select>
+          </label>
+          <label>Flow iterated on the subcooling
+            <select id="sw-iter">
+              <option value="1">Yes</option>
+              <option value="0">No (imposed flow)</option>
+            </select>
+          </label>
+          <label>Subcooling iteration
+            <select id="sw-exact">
+              <option value="0">EVAP-COND</option>
+              <option value="1">Exact</option>
+            </select>
+          </label>
+          <label title="Air flow corrected for the inlet temperature and pressure.">Air flow adjustment
+            <select id="sw-adjust">
+              <option value="0">Off</option>
+              <option value="1">On</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="primary" id="btn-sweep-run" disabled>Run</button>
+          <button type="button" id="btn-sweep-stop" disabled>Cancel</button>
+          <button type="button" id="btn-sweep-csv" disabled>Export CSV</button>
+        </div>
+        <div class="progress" id="sweep-progress" hidden><div class="bar"></div><span class="txt"></span></div>
+      </div>
+
+      <div class="panel">
+        <h2>Displayed quantities</h2>
+        <div id="sw-outputs" class="checks"></div>
+        <p class="hint">Checking or unchecking a quantity does not rerun the calculation: each quantity is plotted against the swept variable.</p>
+      </div>
+    </div>
+
+    <div id="sw-charts" class="out-charts"></div>
+
+    <div class="panel">
+      <h3>Results</h3>
+      <p class="hint warn-hint" id="sw-stale" hidden>Coil changed since this sweep: run it again.</p>
+      <div class="table-wrap"><table id="sweep-table" class="data"></table></div>
+      <p class="hint">Click a row to open it in the Point tab with tube-by-tube detail.</p>
+    </div>
+  </section>
+
+  <!-- ===================== TUBES ===================== -->
+  <section id="tab-tubes" role="tabpanel" class="tab">
+    <div id="tubes-empty" class="panel empty">Compute a point first (Point tab) to see tube-by-tube detail.</div>
+    <div id="tubes-content" hidden>
+      <div class="layout-tubes">
+        <div class="panel">
+          <div class="chart-head">
+            <h3>Coil map</h3>
+            <div class="inline"><label>Color <select id="heat-var"></select></label></div>
+          </div>
+          <div id="heat-legend" class="heat-legend"></div>
+          <div id="heat-svg" class="svg-scroll"></div>
+        </div>
+        <div class="panel">
+          <div class="chart-head">
+            <h3>Profile along circuits</h3>
+            <div class="inline"><label>Quantity <select id="prof-var"></select></label></div>
+          </div>
+          <div id="chart-profile"></div>
+          <div id="rows-table"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="chart-head">
+          <h3>Tube-by-tube detail</h3>
+          <div class="actions"><button type="button" id="btn-tubes-csv">Export CSV</button></div>
+        </div>
+        <div class="table-wrap"><table id="tubes-table" class="data"></table></div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>Engine: Rust port of NIST EVAP-COND 5.0 (evaporator and condenser), EVAP-COND property tables (built-in R32 evaporating table, other tables loaded on demand). Local computation, in the browser.</footer>
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
