@@ -1,0 +1,48 @@
+RustEvap is a Rust port derived from EVAP-COND 5.0, software developed by the
+National Institute of Standards and Technology (NIST):
+https://www.nist.gov/services-resources/software/evap-cond-version-50
+
+Source: National Institute of Standards and Technology (NIST), EVAP-COND 5.0.
+
+Modifications: starting in November 2026, the EVAP-COND 5.0 tube-by-tube
+evaporator/condenser model was reimplemented in Rust from the behaviour of the
+distributed Windows executable (engine, case driver, multi-fluid property
+tables, WebAssembly binding and web interface). The resulting work is not
+NIST software and is neither affiliated with nor endorsed by NIST. The original
+Rust code is licensed under the GNU AGPL v3 or later (see LICENSE); the NIST
+notice below applies to the EVAP-COND software and to the EVAP-COND data files
+redistributed in this repository (examples/evap-cond/HX/,
+tests/data/, data/fluids/).
+
+data/fluids/R32.low.evp is not part of the EVAP-COND distribution: it was
+generated with the TableGen 2 program (gen-table.exe, based on NIST REFPROP)
+shipped with EVAP-COND 5.0, using the same settings format as the EVAP-COND
+tables, over a lower pressure range (tools/gen_low_tables.sh).
+
+---------------------------------------------------------------------------
+NIST notice for EVAP-COND 5.0 (reproduced unmodified):
+
+This software package is provided by NIST as a public service. You may use,
+copy and distribute copies of the software in any medium, provided that you
+keep intact this entire notice. Please explicitly acknowledge the National
+Institute of Standards and Technology as the source of the software in
+distributed copies.
+
+NIST-developed software is expressly provided "AS IS." NIST MAKES NO WARRANTY
+OF ANY KIND, EXPRESSED, IMPLIED, IN FACT OR ARISING BY OPERATION OF LAW,
+INCLUDING, WITHOUT LIMITATION, THE IMPLIED WARRANTY OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT AND DATA ACCURACY. NIST NEITHER
+REPRESENTS NOR WARRANTS THAT THE OPERATION OF THE SOFTWARE WILL BE
+UNINTERRUPTED OR ERROR-FREE, OR THAT ANY DEFECTS WILL BE CORRECTED. NIST DOES
+NOT WARRANT OR MAKE ANY REPRESENTATIONS REGARDING THE USE OF THE SOFTWARE OR
+THE RESULTS THEREOF, INCLUDING BUT NOT LIMITED TO THE CORRECTNESS, ACCURACY,
+RELIABILITY, OR USEFULNESS OF THE SOFTWARE.
+
+You are solely responsible for determining the appropriateness of using and
+distributing the software and you assume all risks associated with its use,
+including but not limited to the risks and costs of program errors, compliance
+with applicable laws, damage to or loss of data, programs or equipment, and the
+unavailability or interruption of operation. This software is not intended to
+be used in any situation where a failure could cause risk of injury or damage
+to property. The software developed by NIST employees is not subject to
+copyright protection within the United States.

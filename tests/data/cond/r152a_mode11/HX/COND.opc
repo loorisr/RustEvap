@@ -1,0 +1,9 @@
+11
+Air inlet temperature (C)      ,20.300000
+Air inlet pressure (kPa)       ,95.280000
+Air inlet relative humidity (-),0.200000
+Refrig. inlet pressure (kPa)   ,775.069400
+Refrig. inlet temperature (C)  ,37.160000
+Refrig. mass flow rate (kg/h)  ,213.929645
+1/0 = Y/N; iterate subcooling  ,1.000000
+Target subcooling (C)          ,3.860000
