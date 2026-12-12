@@ -45,7 +45,7 @@ enum Pattern {
 /// Two-phase heat transfer coefficient of Thome.
 ///
 /// Same contract as [`jung_didion`]: `p` in kPa, `mdot` in kg/s, `d` and
-/// `length` in m, `tube_type` 1 = smooth, 2 = microfinned. Returns
+/// `length` in m, `tube_type` 1 = smooth, 2 = rifled / grooved. Returns
 /// `(h, Xtt)` with `h` in kW/(m² K).
 ///
 /// [`jung_didion`]: crate::evap::refrig::jung_didion

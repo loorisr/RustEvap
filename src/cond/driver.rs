@@ -32,10 +32,17 @@ pub struct CondOpc {
     pub subcooling: f64,
 }
 
+/// Number after the last separator of a `label, value` line, a trailing
+/// `!` comment removed first (it may itself contain commas). Same rule as
+/// the evaporator files.
+fn after_sep(line: &str) -> Option<&str> {
+    let code = line.split('!').next().unwrap_or(line);
+    code.rsplit(',').next()?.split_whitespace().next()
+}
+
 fn value(line: &str) -> Result<f64, String> {
-    line.rsplit(',')
-        .next()
-        .and_then(|v| v.trim().parse::<f64>().ok())
+    after_sep(line)
+        .and_then(|v| v.parse::<f64>().ok())
         .ok_or_else(|| format!("COND.opc: no value in « {line} »"))
 }
 
@@ -66,31 +73,20 @@ pub struct CdSet {
     pub n_sections: usize,
 }
 
-/// Leading integer of the value after the last comma (the first line
-/// carries a trailing `!` comment that itself contains commas).
-fn first_int(line: &str) -> Result<i64, String> {
-    let v = line.split('!').next().unwrap_or("");
-    v.rsplit(',')
-        .next()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .ok_or_else(|| format!("cdset.txt: « {line} »"))
-}
-
 pub fn parse_cdset(txt: &str) -> Result<CdSet, String> {
     let lines: Vec<&str> = txt.lines().collect();
     let int = |i: usize| -> Result<i64, String> {
         lines
             .get(i)
-            .and_then(|l| l.rsplit(',').next())
-            .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.trim().parse::<i64>().ok())
+            .and_then(|l| after_sep(l))
+            .and_then(|v| v.parse::<i64>().ok())
             .ok_or_else(|| format!("cdset.txt: line {}", i + 1))
     };
-    Ok(CdSet {
-        corr: first_int(lines.first().copied().unwrap_or(""))? as i32,
-        airflow_adjust: int(1)? != 0,
-        n_sections: int(2)?.max(1) as usize,
-    })
+    let n_sections = int(2)?;
+    if !(1..=100).contains(&n_sections) {
+        return Err(format!("cdset.txt: {n_sections} sections (1 to 100)"));
+    }
+    Ok(CdSet { corr: int(0)? as i32, airflow_adjust: int(1)? != 0, n_sections: n_sections as usize })
 }
 
 /// Result of a condenser case.
@@ -107,6 +103,9 @@ pub struct CondResult {
     pub subcooling: f64,
     /// Air-side pressure drop (not computed by EVAP-COND), or why it is missing.
     pub air_dp: Result<crate::evap::air_dp::AirDp, String>,
+    /// Outlet state and targets not reached (the flow search returns its
+    /// closest evaluation without saying so), as the web interface reports.
+    pub warnings: Vec<String>,
 }
 
 /// Air-side pressure drop of a converged condenser: dry rows (no
@@ -135,7 +134,21 @@ fn outcome(
     let t_sat_out = table.sat_at_p(coil.p_out, true).map_err(|e| e.0)?.t;
     let subcooling = t_sat_out - coil.t_out;
     let air_dp = cond_air_dp(geo, &coil, opc.t_air_c + 273.15, opc.p_air, opc.rh);
-    Ok(CondResult { coil, mdot, p_in, t_in, t_sat_in, t_sat_out, subcooling, air_dp })
+    let mut warnings = Vec::new();
+    if coil.x_out >= 1.0 {
+        warnings.push("superheated vapor at the outlet: the refrigerant does not condense completely".to_string());
+    } else if coil.x_out > 0.0 {
+        warnings.push(format!("two-phase outlet (x = {:.3}): no subcooling", coil.x_out));
+    } else if opc.iterate_subcooling && (subcooling - opc.subcooling).abs() > 0.3 {
+        warnings.push(format!(
+            "outlet subcooling {subcooling:.2} K instead of {:.2} K (EVAP-COND's iteration stopped early or no flow reaches it)",
+            opc.subcooling
+        ));
+    }
+    if coil.t_out < opc.t_air_c + 273.15 + 0.3 {
+        warnings.push("very small refrigerant / air approach at the outlet".into());
+    }
+    Ok(CondResult { coil, mdot, p_in, t_in, t_sat_in, t_sat_out, subcooling, air_dp, warnings })
 }
 
 /// Runs the case described by `opc` on the coil `geo`. With the
@@ -452,21 +465,23 @@ pub fn liquid_tp(table: &Table, t: f64, p: f64) -> Result<(f64, f64), String> {
 }
 
 /// Condensing table of a fluid shipped in `data/fluids/` (`<fluid>.cnd`).
-pub fn fluid_cond_table_path(name: &str) -> String {
-    let name = name.trim();
-    let name = if name.eq_ignore_ascii_case("R32") { "R32" } else { name };
-    format!("{}/data/fluids/{name}.cnd", env!("CARGO_MANIFEST_DIR"))
+pub fn fluid_cond_table_path(name: &str) -> PathBuf {
+    crate::evap::table::locate_fluid_file(&format!(
+        "{}.cnd",
+        crate::evap::table::fluid_file_stem(name)
+    ))
 }
 
 /// Table of a case: `TABLE/TABLE.CND` when present, otherwise the shipped
 /// table of `FLUID` (R32 by default).
 pub fn cond_table_path(dir: &Path) -> PathBuf {
-    let local = dir.join("TABLE/TABLE.CND");
-    if local.is_file() {
+    // EVAP-COND writes TABLE.CND; accept the lower-case spelling the
+    // evaporator uses (`table.evp`).
+    if let Some(local) = ["TABLE/TABLE.CND", "TABLE/table.cnd"].iter().map(|f| dir.join(f)).find(|p| p.is_file()) {
         local
     } else {
         let fluid = crate::knob_var!("FLUID").unwrap_or_else(|_| "R32".to_string());
-        PathBuf::from(fluid_cond_table_path(&fluid))
+        fluid_cond_table_path(&fluid)
     }
 }
 
@@ -479,11 +494,14 @@ pub fn run_case(dir: &Path) -> Result<CondResult, String> {
 /// [`run_case`] with air-side pressure drop options.
 pub fn run_case_with(dir: &Path, air_dp: &crate::evap::air_dp::AirDpOptions) -> Result<CondResult, String> {
     let rd = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-    let opc = parse_opc(&rd(&dir.join("HX/COND.opc"))?)?;
-    let set = parse_cdset(&rd(&dir.join("HX/cdset.txt"))?)?;
-    let mut geo = CoilGeometry::parse(&rd(&dir.join("HX/COND.dat"))?)?;
+    let find = |f: &str| crate::evap::driver::find(dir, f);
+    let opc = parse_opc(&rd(&find("COND.opc")?)?)?;
+    let set = parse_cdset(&rd(&find("cdset.txt")?)?)?;
+    let dat = find("COND.dat")?;
+    let mut geo = CoilGeometry::parse(&rd(&dat)?)?;
+    geo.check_dimensions().map_err(|e| format!("{}: {e}", dat.display()))?;
     geo.air_dp = *air_dp;
-    let table = Table::load(cond_table_path(dir).to_str().unwrap_or_default())?;
+    let table = Table::load(cond_table_path(dir))?;
     crate::evap::table::reset_out_of_table();
     run(&table, &geo, &set, &opc).map_err(|e| table.explain_error(&e))
 }
@@ -509,7 +527,7 @@ mod tests {
     fn ref_case(name: &str, fluid: &str) -> (Table, CoilGeometry, CdSet, CondOpc) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cond").join(name).join("HX");
         let rd = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
-        let table = Table::load(&fluid_cond_table_path(fluid)).unwrap();
+        let table = Table::load(fluid_cond_table_path(fluid)).unwrap();
         let geo = CoilGeometry::parse(&rd("COND.dat")).unwrap();
         (table, geo, parse_cdset(&rd("cdset.txt")).unwrap(), parse_opc(&rd("COND.opc")).unwrap())
     }

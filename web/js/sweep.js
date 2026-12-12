@@ -36,7 +36,7 @@ const INPUTS = {
   pAir: { label: 'Atmospheric pressure', unit: 'hPa', d: 0, field: 'air_p_hpa', def: 1013.25, from: 900, to: 1050, step: 25 },
   tsatOut: { label: 'Outlet Tsat', unit: '°C', d: 1, field: 'tsat_out_c', mode: true, def: -5, from: -15, to: 0, step: 1 },
   pOut: { label: 'Outlet pressure', unit: 'kPa', d: 1, field: 'p_out_kpa', mode: true, def: 690, from: 500, to: 900, step: 20 },
-  sh: { label: 'Superheat', unit: 'K', d: 1, field: 'sh_k', mode: true, def: 5, from: 0, to: 15, step: 1 },
+  sh: { label: 'Superheat', unit: 'K', d: 1, field: 'sh_k', mode: true, def: 5, from: 1, to: 15, step: 1 },
   xOut: { label: 'Outlet quality', unit: '–', d: 2, field: 'x_out_target', mode: true, def: 0.95, from: 0.8, to: 1, step: 0.02 },
   mref0: { label: 'Initial flow (solver start)', unit: 'kg/h', d: 0, field: 'mref_kgh_3', mode: true, def: 150 },
   tsatIn: { label: 'Inlet Tsat', unit: '°C', d: 1, field: 'tsat_in_c', mode: true, def: -5, from: -15, to: 0, step: 1 },

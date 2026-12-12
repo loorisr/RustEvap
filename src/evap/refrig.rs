@@ -153,7 +153,8 @@ pub fn mixture_factor(xl: f64, xv: f64, p_over_pc: f64) -> f64 {
 /// `t` saturation temperature (K), `p` pressure (kPa), `x_in`/`x_out`
 /// section inlet/outlet qualities, `mdot` mass flow rate (kg/s),
 /// `d` inside diameter (m), `length` section length (m),
-/// `tube_type` EVAP tube type (1 = smooth, 2 = microfinned, 3 = other).
+/// `tube_type` EVAP tube type (1 = smooth, 2 = rifled / grooved,
+/// 3 = micro-fin with explicit height and angle, not read from the `.DAT`).
 ///
 /// Returns `(h, Xtt)` with h in kW/(m² K).
 pub fn jung_didion(

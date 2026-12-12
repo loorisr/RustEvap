@@ -6,7 +6,8 @@
 //   there are several: one worker stays free for interactive calls.
 // - cancelGroup(g) only cancels tasks of group g (e.g. "sweep").
 // - If workers keep crashing (missing module, etc.), the pool
-//   goes down and rejects calls instead of looping.
+//   goes down and rejects background calls instead of looping; the next
+//   priority call (a user action) restarts it, without reloading the page.
 
 const WORKER_URL = new URL('./worker.js', import.meta.url);
 const MAX_CRASHES = 3;
@@ -82,7 +83,17 @@ export class Pool {
     }
   }
 
+  /** Recreates all workers after the pool went down. */
+  restart() {
+    for (const w of this.workers) if (w.worker) w.worker.terminate();
+    this.dead = null;
+    this.crashes = 0;
+    this.workers = [];
+    for (let i = 0; i < this.size; i++) this.workers.push(this.#spawn());
+  }
+
   #enqueue(task, front) {
+    if (this.dead && task.priority) this.restart();
     if (this.dead) { task.reject(this.dead); return; }
     if (front) this.queue.unshift(task); else this.queue.push(task);
     this.#pump();

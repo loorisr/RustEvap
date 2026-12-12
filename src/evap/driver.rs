@@ -18,9 +18,6 @@ use crate::evap::opc::{load_evset, load_opc, Opc};
 use crate::evap::run::{solve_mode3, solve_mode6_with_coil, RunResult, Secant};
 use crate::evap::table::{fluid_table_path, Table};
 
-/// Air flow factor of `airflow_adjust=1`, measured on EVAP
-/// (≈ 0.9786 on EVAP1n, identical with two .vel profiles).
-const AIRFLOW_ADJUST_FACTOR: f64 = 0.9786;
 
 #[derive(Clone, Debug)]
 pub struct CaseResult {
@@ -32,7 +29,14 @@ pub struct CaseResult {
     pub p_in: f64,
     pub p_out: f64,
     pub t_air_out_c: f64,
+    /// Dew temperature at the inlet pressure (°C), whatever the mode: the
+    /// same convention as the outlet Tsat and the mode 6 input, so that for
+    /// a zeotropic blend the difference with the outlet Tsat is the pressure
+    /// drop only, not the glide.
     pub t_sat_in_c: f64,
+    /// Refrigerant temperature at the inlet (P_in, x_in) (°C), as printed
+    /// in the "Inlet and outlet temperatures" line of SI.RES.
+    pub t_ref_in_c: f64,
     pub t_ref_out_c: f64,
     pub x_in: f64,
     pub x_out: f64,
@@ -57,23 +61,45 @@ pub struct CaseResult {
     pub air_dp: Result<crate::evap::air_dp::AirDp, String>,
 }
 
-fn find(case: &Path, rel: &str) -> Result<PathBuf, String> {
+/// Input file `rel` of a case, in `HX/` or the case root. The name is
+/// matched without regard to case when the exact name is absent (files
+/// coming from Windows are often `EVAP.DAT`, `EVAP.OPC`).
+pub(crate) fn find(case: &Path, rel: &str) -> Result<PathBuf, String> {
     for base in [case.join("HX"), case.to_path_buf()] {
         let p = base.join(rel);
         if p.is_file() {
             return Ok(p);
         }
+        if let Ok(rd) = fs::read_dir(&base) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case(rel) {
+                    return Ok(p);
+                }
+            }
+        }
     }
-    Err(format!("{} not found in {}", rel, case.display()))
+    Err(format!("{} not found in {} (nor in its HX/ folder)", rel, case.display()))
+}
+
+/// `EVAP.vel` (2D velocity file) is not used by the port: warns when the
+/// case holds one that is not the default profile (`-1` everywhere).
+fn vel_warning(case: &Path) -> Option<String> {
+    let p = find(case, "EVAP.vel").ok()?;
+    let txt = fs::read_to_string(&p).ok()?;
+    let custom = match crate::evap::velocity::VelocityProfile::parse(&txt) {
+        Ok(v) => v.values.iter().any(|c| c.2 != -1.0),
+        Err(_) => true,
+    };
+    custom.then(|| format!("{} ignored: only the velocity profile of the .DAT is used", p.display()))
 }
 
 fn table_path(case: &Path) -> PathBuf {
-    let local = case.join("TABLE/table.evp");
-    if local.is_file() {
+    if let Some(local) = ["TABLE/table.evp", "TABLE/TABLE.EVP"].iter().map(|f| case.join(f)).find(|p| p.is_file()) {
         local
     } else {
         let fluid = crate::knob_var!("FLUID").unwrap_or_else(|_| "R32".to_string());
-        PathBuf::from(fluid_table_path(&fluid))
+        fluid_table_path(&fluid)
     }
 }
 
@@ -205,9 +231,9 @@ pub fn solve_mode7(
     // EVAP does in mode 7 (P_coil = P_upstream − Δp_dist).
     // Target outlet enthalpy: (Tsat_out + superheat, P_sat_out).
     let h_target = table
-        .tp_flash(t_sat_out + sh_out_c, p_out_target, table.pc)
+        .superheated_vapor(t_sat_out, p_out_target, sh_out_c)
         .map_err(|e| format!("TPFLSH(mode 7 target): {}", e.0))?
-        .h;
+        .0;
     let eval = |p_up: f64, m: f64| -> Result<(f64, f64, f64, f64, CoilResult), String> {
         let dist = distributor::pressure_drop(
             table,
@@ -402,9 +428,9 @@ pub fn solve_mode8(
         .map_err(|e| format!("SAT_T(mode 8 outlet): {}", e.0))?
         .p;
     let h_out_target = table
-        .tp_flash(t_sat_out + sh_out_c, p_sat_out, table.pc)
+        .superheated_vapor(t_sat_out, p_sat_out, sh_out_c)
         .map_err(|e| format!("TPFLSH(mode 8 outlet): {}", e.0))?
-        .h
+        .0
         / table.mm;
     // EVAP starts at P_sat(Tsat_out + 3.5 K) and at the inlet flow,
     // but the two-phase/superheated bifurcation is very sensitive there. We start
@@ -908,8 +934,9 @@ pub fn solve_mode_quality(
     Ok((run, coil))
 }
 
-/// Mode 2: imposed inlet and outlet pressures, the flow rate is solved
-/// (secant on P_out, tolerance 0.01 kPa). Also used for modes 4 and 7.
+/// Imposed inlet and outlet pressures, the flow rate is solved (secant on
+/// P_out, tolerance 0.01 kPa). Not an EVAP option: only the web
+/// interface's option 7 (inlet and outlet Tsat imposed) uses it.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_mode2_pressures(
     table: &Table,
@@ -933,6 +960,7 @@ pub fn solve_mode2_pressures(
     };
     let mut m1 = m0 * 1.05;
     let mut r1 = eval(m1)?;
+    let mut n_runs = 2;
     for _ in 0..40 {
         let f0 = r0.p_out - p_out_target;
         let f1 = r1.p_out - p_out_target;
@@ -944,10 +972,12 @@ pub fn solve_mode2_pressures(
             m2 = 0.5 * (m0 + m1);
         }
         m2 = m2.clamp(0.2 * m_init, 5.0 * m_init);
+        n_runs += 1;
         let r2 = match eval(m2) {
             Ok(r) => r,
             Err(_) => {
                 m2 = 0.5 * (m0 + m1);
+                n_runs += 1;
                 eval(m2)?
             }
         };
@@ -973,7 +1003,7 @@ pub fn solve_mode2_pressures(
         t_out: r.t_ref_out,
         sh_out,
         x_out: r.x_out,
-        n_runs: 40,
+        n_runs,
     };
     Ok((run, r))
 }
@@ -1091,10 +1121,7 @@ pub fn solve(
     // capacity is n × that of one slab, but the pressure, superheat and
     // per-tube states are those of the representative slab.
     let n_slabs = geo.n_slabs.max(1) as f64;
-    let mut airflow = geo.airflow_m3min * 60.0 / n_slabs;
-    if geo.airflow_adjust {
-        airflow *= AIRFLOW_ADJUST_FACTOR;
-    }
+    let airflow = geo.airflow_m3min * 60.0 / n_slabs * geo.airflow_factor();
     let m_opc = opc.m_ref_kg_h / n_slabs;
     let air = AirInlet {
         t: opc.air_t_c + 273.15,
@@ -1257,7 +1284,11 @@ pub fn solve(
             p_in: run.p_in,
             p_out: run.p_out,
             t_air_out_c: coil.t_air_out - 273.15,
-            t_sat_in_c: run.t_sat_in - 273.15,
+            t_sat_in_c: table.sat_at_p(run.p_in, false).map_or(run.t_sat_in, |s| s.t) - 273.15,
+            t_ref_in_c: table
+                .pq_flash(run.p_in, x_in_out, table.pc)
+                .map_or(run.t_sat_in, |f| f.t)
+                - 273.15,
             t_ref_out_c: run.t_out - 273.15,
             x_in: x_in_out,
             x_out: run.x_out,
@@ -1286,13 +1317,15 @@ pub fn run_case_with(case: &Path, air_dp: &crate::evap::air_dp::AirDpOptions) ->
     let dat = find(case, "EVAP.dat")?;
     let opc = load_opc(&find(case, "EVAP.opc")?)?;
     let evset = load_evset(&find(case, "evset.txt")?)?;
-    let table = Table::load(table_path(case).to_str().unwrap_or("TABLE/table.evp"))?;
-    let mut geo = CoilGeometry::load(dat.to_str().unwrap_or("EVAP.dat"))?;
+    let table = Table::load(table_path(case))?;
+    let mut geo = CoilGeometry::load(&dat)?;
+    geo.check_dimensions().map_err(|e| format!("{}: {e}", dat.display()))?;
     geo.htc = evset.htc;
     geo.airflow_adjust = evset.airflow_adjust;
     geo.air_dp = *air_dp;
     crate::evap::table::reset_out_of_table();
-    let (_run, result) = solve(&table, &geo, &opc, evset.n_sections).map_err(|e| table.explain_error(&e))?;
+    let (_run, mut result) = solve(&table, &geo, &opc, evset.n_sections).map_err(|e| table.explain_error(&e))?;
+    result.warnings.extend(vel_warning(case));
     Ok(result)
 }
 
@@ -1334,7 +1367,7 @@ pub fn write_si_res(case: &Path, r: &CaseResult) -> Result<PathBuf, String> {
         r.q_total - r.fan_power_kw,
         r.t_ref_out_c - r.sh_out,
         r.sh_out,
-        r.t_sat_in_c,
+        r.t_ref_in_c,
         r.t_ref_out_c,
         r.p_in,
         r.p_out,
@@ -1356,6 +1389,9 @@ pub fn write_si_res(case: &Path, r: &CaseResult) -> Result<PathBuf, String> {
     for w in &r.warnings {
         txt.push_str(&format!("  WARNING: {w}\n"));
     }
+    if let Some(s) = crate::evap::knobs::active_summary() {
+        txt.push_str(&format!("  WARNING: {s}\n"));
+    }
     fs::write(&path, txt).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
 }
@@ -1369,6 +1405,14 @@ mod tests {
     #[test]
     fn result_files_and_warnings() {
         let dir = std::env::temp_dir().join(format!("evap_result_files_{}", std::process::id()));
+        /// Removes the directory even when an assertion fails.
+        struct RmOnDrop(std::path::PathBuf);
+        impl Drop for RmOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RmOnDrop(dir.clone());
         for sub in ["HX", "TABLE"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
@@ -1626,7 +1670,7 @@ pub fn write_bt_res(case: &Path, r: &CaseResult) -> Result<PathBuf, String> {
         c_to_f(r.t_ref_out_c - r.sh_out),
         // A temperature difference: no 32 °F offset.
         r.sh_out * 9.0 / 5.0,
-        c_to_f(r.t_sat_in_c),
+        c_to_f(r.t_ref_in_c),
         c_to_f(r.t_ref_out_c),
         r.p_in * kpa_to_psia,
         r.p_out * kpa_to_psia,

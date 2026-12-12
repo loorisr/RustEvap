@@ -708,7 +708,7 @@ pub fn air_pressure_drop(geo: &CoilGeometry, rows: &[AirRow], m_air: f64, p_kpa:
     };
     // A plain-fin dry law standing in for another fin type: the adjustment
     // corrects it, so it is not applied to the wet law of the fin type.
-    let stand_in = law.map_or(true, |l| l.is_plain() && fin_type != FIN_PLANE);
+    let stand_in = law.is_none_or(|l| l.is_plain() && fin_type != FIN_PLANE);
     let mut names = Vec::new();
     if n_wet < rows.len() || wet_law != WetLaw::WangSlit2001 {
         names.push(opts.name(fin_type).map_err(|e| format!("air pressure drop: {e}"))?);

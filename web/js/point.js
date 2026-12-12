@@ -153,7 +153,7 @@ function renderResult(out, req, r, ms) {
   out.append(h('div', { class: 'result-head' },
     h('h2', { style: 'margin:0' }, r.mode === 7 ? 'Result, inlet + outlet Tsat' : `Result, option ${r.mode}`),
     h('span', { class: `badge ${r.status}` }, label),
-    h('span', { class: 'muted' }, `${fmt(ms, 0)} ms · ${r.n_runs} coil pass${r.n_runs > 1 ? 'es' : ''}${req.fast ? ' · fast mode' : ''}`),
+    h('span', { class: 'muted' }, `${fmt(ms, 0)} ms · ${r.n_runs} coil pass${r.n_runs > 1 ? 'es' : ''}`),
     h('button', { type: 'button', style: 'margin-left:auto', onclick: () => showTab('tubes') }, 'Tube-by-tube detail →')
   ));
 
@@ -168,8 +168,8 @@ function renderResult(out, req, r, ms) {
   out.append(h('div', { class: 'cards' },
     h('div', { class: 'card' }, h('h4', {}, 'Refrigerant'), kv([
       ['Inlet / outlet pressure', `${fmt(r.p_in_kpa, 1)} / ${fmt(r.p_out_kpa, 1)} kPa`],
-      ['Inlet / outlet Tsat', `${fmt(r.t_sat_in_c, 2)} / ${fmt(r.t_sat_out_c, 2)} °C`],
-      ['Outlet temperature', `${fmt(r.t_ref_out_c, 2)} °C`],
+      ['Inlet / outlet Tsat (dew)', `${fmt(r.t_sat_in_c, 2)} / ${fmt(r.t_sat_out_c, 2)} °C`],
+      ['Inlet / outlet temperature', `${fmt(r.t_ref_in_c, 2)} / ${fmt(r.t_ref_out_c, 2)} °C`],
       ['Superheat', `${fmt(r.sh_k, 2)} K`],
       ['Inlet / outlet quality', `${fmt(r.x_in, 3)} / ${fmt(r.x_out, 3)}`],
       ['Inlet / outlet enthalpy', `${fmt(r.h_in_kjkg, 1)} / ${fmt(r.h_out_kjkg, 1)} kJ/kg`],
@@ -184,7 +184,7 @@ function renderResult(out, req, r, ms) {
       ['Circuits', `${r.n_circuits}`],
     ])),
     h('div', { class: 'card' }, h('h4', {}, 'Air'), kv([
-      ['Inlet', `${fmt(req.air_t_c, 1)} °C · ${fmt(req.air_rh_pct, 0)} % · ${fmt(req.air_p_hpa ?? 985, 1)} hPa`],
+      ['Inlet', `${fmt(req.air_t_c, 1)} °C · ${fmt(req.air_rh_pct, 0)} % · ${fmt(req.air_p_hpa ?? 1013.25, 1)} hPa`],
       ['Outlet', `${fmt(r.air_t_out_c, 2)} °C · ${fmt(r.air_rh_out_pct, 1)} %`],
       ['Condensate', `${fmt(r.condensate_kgh, 2)} kg/h`],
       ['Face velocity', `${fmt(r.face_velocity_ms, 2)} m/s`],
@@ -314,7 +314,9 @@ function exportSiRes() {
   const outlets = (r.circuits || []).map((c, ci) => {
     const t = r.tubes.find((o) => o.tube === c[c.length - 1]);
     const co = r.circuit_out?.[ci];
-    return t && { ...t, frac: co && r.m_ref_kgh > 0 ? (co.m_kgh * (r.n_slabs ?? 1)) / r.m_ref_kgh : 1 / r.n_circuits };
+    // Superheat at the circuit's own outlet pressure, as in the circuit table.
+    const sh = co?.sh_k ?? (t && t.x_out >= 1 ? t.t_out_c - r.t_sat_out_c : 0);
+    return t && { ...t, sh, frac: co && r.m_ref_kgh > 0 ? (co.m_kgh * (r.n_slabs ?? 1)) / r.m_ref_kgh : 1 / r.n_circuits };
   }).filter(Boolean);
   // Rows in the air direction: row 1 is the air inlet.
   const airDist = [req.air_t_c, ...r.rows.map((w) => w.t_out_c)];
@@ -332,12 +334,12 @@ function exportSiRes() {
   L.push(`  Sensible capacity with fan heat:   ${f((r.q_sens_w - r.fan_w) / 1000, 10, 3)} [kW]`);
   L.push(`  Total capacity with fan heat:      ${f(r.q_net_w / 1000, 10, 3)} [kW]`);
   L.push(`  Outlet saturated temp. and superheat:${f(r.t_sat_out_c, 6, 1)}   ${f(r.sh_k, 6, 1)}   [C]`);
-  L.push(`  Inlet and outlet temperatures:     ${f(r.t_sat_in_c, 7, 1)}  ${f(r.t_ref_out_c, 7, 1)}   [C]`);
+  L.push(`  Inlet and outlet temperatures:     ${f(r.t_ref_in_c ?? r.t_sat_in_c, 7, 1)}  ${f(r.t_ref_out_c, 7, 1)}   [C]`);
   L.push(`  Inlet and outlet pressures:        ${f(r.p_in_kpa, 8, 1)} ${f(r.p_out_kpa, 8, 1)}   [kPa] `);
   L.push(`  Inlet and outlet qualities:        ${f(r.x_in, 8, 3)} ${f(r.x_out, 8, 3)}`, ' ');
   L.push('  AIR SIDE');
   L.push(`  Air vol. flow rate:                ${f(req.air_flow_m3h / 60, 7, 1)}   [m^3/min] `);
-  L.push(`  Air inlet pressure:                ${f((req.air_p_hpa ?? 985) / 10, 8, 2)}   [kPa] `);
+  L.push(`  Air inlet pressure:                ${f((req.air_p_hpa ?? 1013.25) / 10, 8, 2)}   [kPa] `);
   L.push(`  Air temperature distribution   [C]:${airDist.map((v) => f(v, 6, 1)).join('')}`);
   L.push(`  Air rel. humidity distribution [%]:${rhDist.map((v) => f(v, 6, 3)).join('')}`);
   L.push(`  Condensate:                        ${f(r.condensate_kgh, 8, 2)}   [kg/h]`);
@@ -348,7 +350,7 @@ function exportSiRes() {
   L.push('  Tube     Quality    Temperature    Superheat   Ref. M. Fract.');
   L.push('    #        (-)          (C)           (C)          (-)', '');
   for (const t of outlets) {
-    L.push(`  ${String(t.tube).padStart(3)}     ${f(t.x_out, 7, 3)}      ${f(t.t_out_c, 7, 1)}       ${f(t.x_out >= 1 ? t.t_out_c - r.t_sat_out_c : 0, 7, 1)}        ${f(t.frac, 7, 3)}`);
+    L.push(`  ${String(t.tube).padStart(3)}     ${f(t.x_out, 7, 3)}      ${f(t.t_out_c, 7, 1)}       ${f(t.sh, 7, 1)}        ${f(t.frac, 7, 3)}`);
   }
   L.push(' ', '  ---------------------------------------------------------------------------');
   download('SI.RES', L.join('\r\n') + '\r\n');
