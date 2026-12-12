@@ -13,15 +13,21 @@ use rustevap::evap::driver::{run_case_with, write_bt_res, write_evap_res, write_
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let Some(dir) = args.get(1) else {
-        eprintln!("usage: run_evap CASE_DIR [--no-write] [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]");
-        std::process::exit(2);
-    };
+    let dir = rustevap::cli::split_args(&args[1..], &["--no-write"], &["--air-f=", "--f-adj="])
+        .unwrap_or_else(|e| {
+            eprintln!("run_evap: {e}");
+            eprintln!("usage: run_evap CASE_DIR [--no-write] [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]");
+            std::process::exit(2);
+        });
+    let dir = &dir;
     let write = !args.iter().any(|a| a == "--no-write");
     let air_dp = AirDpOptions::from_args(&args).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
+    if let Some(s) = rustevap::evap::knobs::active_summary() {
+        eprintln!("run_evap: WARNING: {s}");
+    }
     let case = Path::new(dir);
     match run_case_with(case, &air_dp) {
         Ok(r) => {

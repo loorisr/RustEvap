@@ -29,7 +29,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release --workspace
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,6 +64,10 @@ jobs:
           if ! command -v wasm-bindgen >/dev/null || [ "$(wasm-bindgen --version | awk '{print $2}')" != "0.2.130" ]; then
             cargo install wasm-bindgen-cli --version 0.2.130 --locked
           fi
+
+      # wasm-opt (binaryen) shrinks the module; build_web.sh uses it when present.
+      - name: Install binaryen
+        run: sudo apt-get update && sudo apt-get install -y binaryen
 
       - name: Build web/ (WASM + data)
         run: ./build_web.sh

@@ -179,14 +179,14 @@ pub fn solve_mode3(
     // 2.4 kJ/kg just above the dew line. Only the R32 EOS is ported.
     // `H_TARGET_TABLE=1` keeps the table value.
     let h_target = table
-        .tp_flash(t_sat_out + sh_target, p_target, table.pc)
-        .map(|f| {
+        .superheated_vapor(t_sat_out, p_target, sh_target)
+        .map(|(h, vv)| {
             if table.fluid.eq_ignore_ascii_case("R32") && !crate::knob_set!("H_TARGET_TABLE") {
-                crate::evap::eos::h_tr(t_sat_out + sh_target, 1.0 / f.vv) / table.mm
+                crate::evap::eos::h_tr(t_sat_out + sh_target, 1.0 / vv) / table.mm
             } else if let Some(eos) = crate::evap::eos_gen::for_table(table).filter(|_| !crate::knob_set!("H_TARGET_TABLE")) {
-                eos.h(t_sat_out + sh_target, 1.0 / f.vv) / table.mm
+                eos.h(t_sat_out + sh_target, 1.0 / vv) / table.mm
             } else {
-                f.h / table.mm
+                h / table.mm
             }
         })
         .map_err(|e| format!("TPFLSH target: {}", e.0))?;

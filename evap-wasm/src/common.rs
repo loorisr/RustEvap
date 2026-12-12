@@ -115,9 +115,45 @@ pub fn explain(e: String, tb: &Table, fluid: &str, kind: &str, hint: Option<Stri
     if !is_property_error(&e) {
         return e;
     }
-    let range = table_range(tb).describe(fluid, kind);
-    let hint = hint.unwrap_or_else(|| {
-        "Usually a pressure drop too large for the circuits (flow too high: lower it, or use more circuits), or a temperature outside the table.".into()
-    });
+    let r = table_range(tb);
+    let range = r.describe(fluid, kind);
+    let hint = hint.unwrap_or_else(|| default_hint(&e, r.p_min, r.p_max, kind == "evaporating").into());
     format!("A refrigerant state left the property table ({range}). {hint} Engine detail: {e}")
+}
+
+/// Pressure `p=…` quoted in an engine error, if any.
+fn quoted_pressure(e: &str) -> Option<f64> {
+    let i = e.find("p=")? + 2;
+    let num: String = e[i..].chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E')).collect();
+    num.parse().ok()
+}
+
+/// Likely cause of a property-table error, from the routine that failed
+/// and the pressure it was called at.
+fn default_hint(e: &str, p_min: f64, p_max: f64, evaporating: bool) -> &'static str {
+    if e.contains("target") || e.contains("outlet)") {
+        return "The outlet target state could not be computed: check the outlet Tsat or pressure, and the superheat.";
+    }
+    match quoted_pressure(e) {
+        Some(p) if p < p_min => {
+            "The pressure fell below the table: pressure drop too large for the circuits (flow too high: lower it, or use more circuits)."
+        }
+        Some(p) if p > p_max => "The pressure rose above the table: saturation temperature too high for this table.",
+        Some(_) if evaporating && e.contains("PHFLSH") => {
+            "The refrigerant enthalpy went beyond the table at a pressure inside it: the vapor is superheated close to the air temperature (refrigerant flow too low, or air too hot for this table)."
+        }
+        _ => "Usually a pressure drop too large for the circuits (flow too high: lower it, or use more circuits), or a temperature outside the table.",
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::default_hint;
+
+    #[test]
+    fn hint_follows_the_cause() {
+        assert!(default_hint("PHFLSH(section) (h=707.22, p=951.55): PHFLSH", 50.0, 1850.0, true).contains("flow too low"));
+        assert!(default_hint("PHFLSH(section) (h=300, p=20.0): PHFLSH", 50.0, 1850.0, true).contains("below the table"));
+        assert!(default_hint("TPFLSH target: TPFLSH-dx", 50.0, 1850.0, true).contains("superheat"));
+    }
 }

@@ -158,6 +158,8 @@ pub fn parse_opc(txt: &str) -> Result<Opc, String> {
                     opc.rh = v;
                 } else if low.contains("outlet sat") {
                     opc.t_sat_out_c = Some(v);
+                } else if low.contains("outlet quality") {
+                    opc.x_out_target = Some(v);
                 } else if low.contains("outlet pressure") {
                     opc.p_out_kpa = Some(v);
                 } else if low.contains("inlet pressure") {
@@ -185,7 +187,45 @@ pub fn parse_opc(txt: &str) -> Result<Opc, String> {
     if !opc.m_ref_kg_h.is_finite() {
         return Err("EVAP.OPC: refrigerant flow missing".into());
     }
+    check_opc(&opc)?;
     Ok(opc)
+}
+
+/// Physical range checks of an `EVAP.OPC` (the web API makes the same
+/// checks on its JSON request). Out-of-range values used to run into
+/// panics deep in the solver (negative inlet humidity with RH in %).
+pub fn check_opc(opc: &Opc) -> Result<(), String> {
+    if !(0.0..=1.0).contains(&opc.rh) {
+        let hint = if opc.rh > 1.0 && opc.rh <= 100.0 {
+            format!(" (EVAP.OPC takes a fraction: write {} for {}%)", opc.rh / 100.0, opc.rh)
+        } else {
+            String::new()
+        };
+        return Err(format!("EVAP.OPC: relative humidity {} outside 0..1{hint}", opc.rh));
+    }
+    if !(opc.air_p_kpa.is_finite() && opc.air_p_kpa > 0.0) {
+        return Err(format!("EVAP.OPC: air pressure {} kPa must be > 0", opc.air_p_kpa));
+    }
+    if !(-100.0..=200.0).contains(&opc.air_t_c) {
+        return Err(format!("EVAP.OPC: air temperature {} C outside -100..200", opc.air_t_c));
+    }
+    if opc.m_ref_kg_h < 0.0 {
+        return Err(format!("EVAP.OPC: refrigerant flow {} kg/h is negative", opc.m_ref_kg_h));
+    }
+    if !(0.0..1.0).contains(&opc.x_in) {
+        return Err(format!("EVAP.OPC: inlet quality {} outside 0..1", opc.x_in));
+    }
+    if let Some(x) = opc.x_out_target {
+        if !(0.0..=1.0).contains(&x) {
+            return Err(format!("EVAP.OPC: outlet quality {x} outside 0..1"));
+        }
+    }
+    for (name, v) in [("inlet pressure", opc.p_in_kpa), ("outlet pressure", opc.p_out_kpa)] {
+        if let Some(v) = v.filter(|v| !(v.is_finite() && *v > 0.0)) {
+            return Err(format!("EVAP.OPC: {name} {v} kPa must be > 0"));
+        }
+    }
+    Ok(())
 }
 
 pub fn load_opc(path: &Path) -> Result<Opc, String> {
@@ -222,6 +262,12 @@ pub fn parse_evset(txt: &str) -> Result<EvSet, String> {
             ev.n_sections = (v as usize).max(1);
         }
     }
+    if !(1..=2).contains(&ev.htc) {
+        return Err(format!("evset.txt: HTC correlation {} (1 = Jung, 2 = Thome)", ev.htc));
+    }
+    if ev.n_sections > 100 {
+        return Err(format!("evset.txt: {} sections per tube (1 to 100)", ev.n_sections));
+    }
     Ok(ev)
 }
 
@@ -244,6 +290,33 @@ mod tests {
         assert!((o.t_sat_out_c.unwrap() - 10.0).abs() < 1e-12);
         assert!((o.sh_c.unwrap() - 5.0).abs() < 1e-12);
         assert!((o.m_ref_kg_h - 311.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn opc_range_checks() {
+        let base = "3\na,27\nb,101.325\nc,RH\nd,10\ne,5\nx,0.2\nm,250\n";
+        assert!(parse_opc(&base.replace("RH", "0.5")).is_ok());
+        let e = parse_opc(&base.replace("RH", "50")).unwrap_err();
+        assert!(e.contains("fraction"), "{e}");
+        assert!(parse_opc(&base.replace("RH", "-0.1")).is_err());
+        assert!(parse_opc(&base.replace("RH", "0.5").replace("x,0.2", "x,1.5")).is_err());
+    }
+
+    #[test]
+    fn labelled_outlet_quality() {
+        // Label fallback (9 values: not positional): the outlet quality is read.
+        let txt = "2\nAir inlet temperature, 27\nAir inlet pressure, 101.325\nRelative humidity, 0.5\n\
+                   Outlet pressure, 600\nOutlet quality, 0.95\nInlet quality, 0.2\nMass flow, 100\nextra, 1\nextra, 2\n";
+        let o = parse_opc(txt).expect("parse");
+        assert_eq!(o.x_out_target, Some(0.95));
+        assert_eq!(o.p_out_kpa, Some(600.0));
+    }
+
+    #[test]
+    fn evset_checks() {
+        assert!(parse_evset("HTC evaporation correlation, 3\n").is_err());
+        assert!(parse_evset("Number of sections in a tube, 1000\n").is_err());
+        assert_eq!(parse_evset("HTC evaporation correlation, 2 !1=Jung, 2=Thome\n").unwrap().htc, 2);
     }
 
     #[test]

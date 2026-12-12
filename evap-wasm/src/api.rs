@@ -418,9 +418,10 @@ pub struct SimRequest {
     /// Include per-tube detail.
     #[serde(default = "d_true")]
     pub detail: bool,
-    /// Fast mode: one coil evaluation per call, without the outer
-    /// flow-split loop (`BAL_FAST=1`). About 6× faster; DOE: same Q with imposed
-    /// pressure and flow, MAPE to EVAP 0.550 → 0.567 % in full solves.
+    /// Fast mode: skips the outer converged flow-split loop (`BAL_FAST=1`).
+    /// The engine now evaluates the coil once per run by default, as EVAP
+    /// does, so this flag only matters with `FLOW_SPLIT_OUTER=1` and does not
+    /// change the result otherwise. Kept for request compatibility.
     #[serde(default)]
     pub fast: bool,
     /// Overall fan efficiency for the fan power estimate from the air
@@ -529,7 +530,12 @@ pub struct SimResult {
     pub dp_fric_kpa: f64,
     pub dp_acc_kpa: f64,
     pub dp_bend_kpa: f64,
+    /// Dew temperature at the inlet pressure (°C): same convention as
+    /// `t_sat_out_c` and the mode 6 input (differs from the inlet
+    /// temperature of a zeotropic blend by the glide).
     pub t_sat_in_c: f64,
+    /// Refrigerant temperature at the inlet (P_in, x_in) (°C).
+    pub t_ref_in_c: f64,
     pub t_sat_out_c: f64,
     pub t_ref_out_c: f64,
     pub sh_k: f64,
@@ -601,7 +607,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
     // One slab is evaluated, with its share of the air and of the
     // refrigerant (as the case driver does); the totals are scaled below.
     let n_slabs = geo.n_slabs as f64;
-    let air_flow_m3h = req.air_flow_m3h / n_slabs;
+    let air_flow_m3h = req.air_flow_m3h / n_slabs * geo.airflow_factor();
     let mref_kgh = req.mref_kgh / n_slabs;
     let p_air_kpa = req.air_p_hpa / 10.0;
     let air = AirInlet {
@@ -830,7 +836,13 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
             ));
         }
         let dt = c(t_sat_out) - tsat_out_c;
-        if dt.abs() > 0.1 {
+        // The solver stops within 0.5 kPa of the outlet pressure: at low
+        // pressure that is more than 0.1 K, so the tolerance follows it.
+        let tol = tb
+            .sat_t(tsat_out_c + 273.15, false)
+            .and_then(|s| tb.sat_at_p(s.p + 0.6, false).map(|h| h.t - (tsat_out_c + 273.15)))
+            .map_or(0.1, |d| d.abs().max(0.1));
+        if dt.abs() > tol {
             warn = true;
             messages.push(format!(
                 "outlet Tsat {:.2} °C instead of {:.2} °C",
@@ -1021,8 +1033,12 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
         dp_acc_kpa: cr.dp_acc,
         dp_bend_kpa: cr.dp_bend,
         t_sat_in_c: tb
-            .sat_at_p(run.p_in, true)
+            .sat_at_p(run.p_in, false)
             .map(|s| c(s.t))
+            .unwrap_or(f64::NAN),
+        t_ref_in_c: tb
+            .pq_flash(run.p_in, req.x_in, tb.pc)
+            .map(|f| c(f.t))
             .unwrap_or(f64::NAN),
         t_sat_out_c: c(t_sat_out),
         t_ref_out_c: c(cr.t_ref_out),
@@ -1504,6 +1520,14 @@ mod tests {
             air_f_n: 0.0,
         };
         let dir = std::env::temp_dir().join(format!("evap_wasm_parity_{}", std::process::id()));
+        /// Removes the directory even when an assertion fails.
+        struct RmOnDrop(std::path::PathBuf);
+        impl Drop for RmOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RmOnDrop(dir.clone());
         // Positional `.opc` values after air T, P and RH (EVAP's order).
         for (mode, vals) in [
             (1, "690.0,5.0,0.2,150.0"),
@@ -1594,6 +1618,14 @@ mod tests {
         load_fluid("R134a_low_test", &main, Some(&low)).unwrap();
         let r = simulate_req(&req).unwrap();
         let case = std::env::temp_dir().join(format!("evap_wasm_low_{}", std::process::id()));
+        /// Removes the directory even when an assertion fails.
+        struct RmOnDrop(std::path::PathBuf);
+        impl Drop for RmOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RmOnDrop(case.clone());
         std::fs::create_dir_all(case.join("HX")).unwrap();
         std::fs::create_dir_all(case.join("TABLE")).unwrap();
         std::fs::write(case.join("TABLE/table.evp"), &main).unwrap();
@@ -1756,5 +1788,50 @@ mod tests {
         assert!((sm - r.m_ref_kgh).abs() < 1e-6 * r.m_ref_kgh);
         let tq: f64 = r.tubes.iter().map(|t| t.q_w).sum();
         assert!((tq - r.q_total_w).abs() < 1.0);
+    }
+}
+
+#[cfg(test)]
+mod review_fixes {
+    use super::*;
+
+    fn req(extra: serde_json::Value) -> SimRequest {
+        let coil: serde_json::Value = serde_json::from_str(&parse_dat(DEFAULT_DAT).unwrap()).unwrap();
+        let mut v = serde_json::json!({"coil": coil, "mode": 6, "air_flow_m3h": 3000.0, "air_t_c": 27.0,
+            "air_rh_pct": 50.0, "tsat_in_c": 5.0, "tsat_out_c": 5.0, "sh_k": 5.0, "x_in": 0.2, "mref_kgh": 150.0});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The air flow adjustment applies the factor of the case driver.
+    #[test]
+    fn airflow_adjust_applies() {
+        let off = simulate_req(&req(serde_json::json!({"airflow_adjust": false}))).unwrap();
+        let on = simulate_req(&req(serde_json::json!({"airflow_adjust": true}))).unwrap();
+        let ratio = on.face_velocity_ms / off.face_velocity_ms;
+        assert!((ratio - rustevap::evap::geom::AIRFLOW_ADJUST_FACTOR).abs() < 1e-9, "{ratio}");
+    }
+
+    /// The inlet Tsat is the dew point at P_in: for a zeotropic blend in
+    /// mode 6 it gives back the input, the inlet temperature is lower.
+    #[test]
+    fn blend_inlet_tsat_is_dew() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let txt = std::fs::read_to_string(format!("{root}/../data/fluids/R407C.evp")).unwrap();
+        load_fluid("R407C", &txt, None).unwrap();
+        let r = simulate_req(&req(serde_json::json!({"fluid": "R407C"}))).unwrap();
+        assert!((r.t_sat_in_c - 5.0).abs() < 0.02, "Tsat_in {}", r.t_sat_in_c);
+        assert!(r.t_ref_in_c < r.t_sat_in_c - 2.0, "T_in {}", r.t_ref_in_c);
+    }
+
+    /// A superheat target below 1 K no longer fails in the table flash.
+    #[test]
+    fn small_superheat_target() {
+        for (mode, sh) in [(3, 0.0), (3, 0.3), (8, 0.0)] {
+            let r = simulate_req(&req(serde_json::json!({"mode": mode, "sh_k": sh})));
+            assert!(r.is_ok(), "mode {mode} sh {sh}: {:?}", r.err());
+        }
     }
 }

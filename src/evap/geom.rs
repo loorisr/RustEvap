@@ -25,7 +25,7 @@ pub struct CoilGeometry {
     /// Boiling correlation: 1 = Jung, 2 = Thome (`evset.txt`).
     pub htc: i32,
     /// `airflow_adjust=1` in `evset.txt`: applies the EVAP-calibrated
-    /// air flow factor (see `driver::AIRFLOW_ADJUST_FACTOR`).
+    /// air flow factor (see [`AIRFLOW_ADJUST_FACTOR`]).
     pub airflow_adjust: bool,
     /// Micro-fin height (m).
     ///
@@ -108,6 +108,20 @@ fn nums<T: std::str::FromStr>(line: &str) -> Vec<T> {
         .collect()
 }
 
+/// Like [`nums`], but a non-empty field that is not a number is an error
+/// naming the line, instead of being skipped (a typo such as `3x` in the
+/// circuit table used to shift the following entries).
+fn nums_strict<T: std::str::FromStr>(line: &str, what: &str) -> Result<Vec<T>, String> {
+    let mut v = Vec::new();
+    for tok in line.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok.parse() {
+            Ok(x) => v.push(x),
+            Err(_) => return Err(format!(".DAT {what}: invalid value '{tok}' in line '{}'", line.trim())),
+        }
+    }
+    Ok(v)
+}
+
 /// Vertical velocity profile in the lines that follow the circuit table of
 /// a `.DAT`: positions (m) and velocities. First line = number of points,
 /// then four lines (positions, 0, velocities, 0). EVAP1n: 4 points at
@@ -136,11 +150,69 @@ pub fn velocity_profile(tail: &[String]) -> (Vec<f64>, Vec<f64>) {
     (Vec::new(), Vec::new())
 }
 
+/// Air flow factor of `airflow_adjust=1`, measured on EVAP
+/// (≈ 0.9786 on EVAP1n, identical with two .vel profiles). EVAP applies it
+/// whatever the air temperature and pressure; a T/P law has not been
+/// identified yet (only one air condition of EVAP1n was measured).
+pub const AIRFLOW_ADJUST_FACTOR: f64 = 0.9786;
+
 impl CoilGeometry {
+    /// Physical consistency of the dimensions (the web API checks the same
+    /// on its JSON coil). `parse` only reads the numbers: a negative
+    /// diameter or a fin thicker than its pitch ran into the solver.
+    pub fn check_dimensions(&self) -> Result<(), String> {
+        let mut e = Vec::new();
+        for (n, v) in [
+            ("tube inner diameter", self.d_in),
+            ("tube outer diameter", self.d_out),
+            ("tube pitch Pt", self.pt),
+            ("row pitch Pl", self.pl),
+            ("coil length", self.length),
+            ("coil height", self.height),
+            ("fin pitch", self.fin_pitch),
+            ("fin thickness", self.fin_thick),
+            ("fin conductivity", self.fin_k),
+            ("tube conductivity", self.tube_k),
+        ] {
+            if !(v.is_finite() && v > 0.0) {
+                e.push(format!("{n} must be > 0 (read {v})"));
+            }
+        }
+        if self.d_in >= self.d_out {
+            e.push("tube inner diameter must be less than the outer diameter".into());
+        }
+        if self.d_out >= self.pt.min(self.pl) {
+            e.push("tube outer diameter must be less than Pt and Pl".into());
+        }
+        if self.fin_thick >= self.fin_pitch {
+            e.push("fin thickness must be less than the fin pitch".into());
+        }
+        if !(self.airflow_m3min.is_finite() && self.airflow_m3min > 0.0) {
+            e.push(format!("air flow must be > 0 (read {} m3/min)", self.airflow_m3min));
+        }
+        if e.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("coil geometry: {}", e.join("; ")))
+        }
+    }
+
+    /// Factor applied to the air flow: [`AIRFLOW_ADJUST_FACTOR`] when
+    /// `airflow_adjust` is set, 1 otherwise. Shared by the CLI driver and
+    /// the web API so both give the same result.
+    pub fn airflow_factor(&self) -> f64 {
+        if self.airflow_adjust {
+            AIRFLOW_ADJUST_FACTOR
+        } else {
+            1.0
+        }
+    }
+
     /// Reads an `EVAP.dat` file (EVAP-COND format).
-    pub fn load(path: &str) -> Result<Self, String> {
-        let txt = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        Self::parse(&txt)
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let txt = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&txt).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Reads the contents of an `EVAP.dat` / `Coil1.DAT`.
@@ -176,7 +248,7 @@ impl CoilGeometry {
             v[5] * 1.0e-3,
         );
 
-        let v: Vec<f64> = nums(next_line()?);
+        let v: Vec<f64> = nums_strict(next_line()?, "second line")?;
         if v.len() < 4 {
             return Err(
                 "invalid .DAT second line (pitch, thickness, fin k, tube k)".into(),
@@ -184,13 +256,20 @@ impl CoilGeometry {
         }
         let (fin_pitch, fin_thick, fin_k, tube_k) = (v[0] * 1.0e-3, v[1] * 1.0e-3, v[2], v[3]);
 
-        let v: Vec<i32> = nums(next_line()?);
+        let v: Vec<i32> = nums_strict(next_line()?, "fin / tube types")?;
         if v.len() < 2 {
             return Err("invalid fin / tube types".into());
         }
         let (fin_type, tube_type) = (v[0], v[1]);
 
-        let n_slabs: usize = next_line()?.trim().parse().unwrap_or(1);
+        let slab_line = next_line()?;
+        let n_slabs: usize = slab_line
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .parse()
+            .map_err(|_| format!(".DAT slab count: invalid line '{}'", slab_line.trim()))?;
         if !(1..=5).contains(&n_slabs) {
             return Err(format!("invalid slab count: {n_slabs}"));
         }
@@ -200,7 +279,7 @@ impl CoilGeometry {
         // (parallel slabs). The EVAP 5.0 solver reads only one line and
         // then duplicates the pattern; a second line shifts the circuit
         // table and produces a corrupted geometry (orphan tubes).
-        let rows: Vec<usize> = nums::<usize>(next_line()?)
+        let rows: Vec<usize> = nums_strict::<usize>(next_line()?, "row widths")?
             .into_iter()
             .take_while(|&n| n > 0)
             .collect();
@@ -243,7 +322,7 @@ impl CoilGeometry {
                 break;
             }
             it.next();
-            raw_next.extend(vals);
+            raw_next.extend(nums_strict::<usize>(line, "circuit table")?);
         }
         if raw_next.len() < n_tubes {
             return Err(format!(

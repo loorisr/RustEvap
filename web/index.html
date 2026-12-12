@@ -145,7 +145,7 @@
         </div>
         <div class="checks">
           <label title="One coil evaluation per solver step. The engine now does this by default, as EVAP does (circuit flows rebalanced between passes), so this switch no longer changes the result."><input type="checkbox" name="fast" checked> Fast mode (single coil evaluation)</label>
-          <label title="Air flow corrected for the inlet temperature and pressure (evset.txt option). Off: the flow is used as given. Same switch and default as the condenser."><input type="checkbox" name="airflow_adjust"> Air flow adjustment</label>
+          <label title="evset.txt option: the air flow is multiplied by 0.9786, the constant factor measured on EVAP-COND (it does not depend on the air temperature or pressure). Off: the flow is used as given."><input type="checkbox" name="airflow_adjust"> Air flow adjustment</label>
         </div>
         <p class="hint" id="coil-hint"></p>
         <div class="actions">
@@ -200,7 +200,7 @@
         <div class="checks">
           <label class="cm" data-modes="11,12" title="EVAP-COND option: the refrigerant flow is adjusted until the outlet reaches the target subcooling."><input type="checkbox" name="iterate_subcooling" checked> Iterate the flow on the subcooling</label>
           <label class="sc" title="Off: EVAP-COND's iteration, which stops within about a quarter of a kelvin of the target (or earlier at low flow). On: the flow is searched until the subcooling matches the target."><input type="checkbox" name="exact_subcooling"> Exact subcooling (precise flow search)</label>
-          <label title="Air flow corrected for the inlet temperature and pressure (cdset.txt option). Off: the flow is used as given. Same switch and default as the evaporator."><input type="checkbox" name="airflow_adjust"> Air flow adjustment</label>
+          <label title="cdset.txt option. As in EVAP-COND, the per-tube air flows are not corrected, so the switch does not change the result; only the air mass flow of the SI.RES export uses the temperature/pressure correction."><input type="checkbox" name="airflow_adjust"> Air flow adjustment</label>
         </div>
         <div class="grid3">
           <label>Refrigerant fluid

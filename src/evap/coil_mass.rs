@@ -267,7 +267,7 @@ pub fn air_block_literal(
             0.0
         };
 
-        let w_new = (w_air_in - wet * (dw_bare + dw_fin)).clamp(0.0, w_air_in);
+        let w_new = (w_air_in - wet * (dw_bare + dw_fin)).min(w_air_in).max(0.0);
         let hfg = crate::evap::water::water_props(t_surf, t_fin, 0.0, w_air_in).h_fg;
         let ql_new = ((w_air_in - w_new) * m_air * hfg).max(0.0);
         (t_out, t_fin, w_new, ql_new, hfg)

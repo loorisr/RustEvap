@@ -20,15 +20,21 @@ fn main() {
             std::process::exit(2);
         };
         let path = rustevap::cond::driver::cond_table_path(std::path::Path::new(dir));
-        let tb = rustevap::evap::table::Table::load(path.to_str().unwrap_or_default()).expect("table");
-        let t: f64 = t.parse().expect("T");
-        println!("{:.4}", tb.sat_t(t, false).expect("sat").p);
+        let tb = rustevap::evap::table::Table::load(&path).unwrap_or_else(|e| { eprintln!("run_cond: {e}"); std::process::exit(1) });
+        let Ok(t) = t.parse::<f64>() else { eprintln!("run_cond: invalid temperature {t:?}"); std::process::exit(2) };
+        match tb.sat_t(t, false) { Ok(s) => println!("{:.4}", s.p), Err(e) => { eprintln!("run_cond: {e:?}"); std::process::exit(1) } }
         return;
     }
-    let Some(dir) = args.get(1) else {
+    let dir = rustevap::cli::split_args(&args[1..], &[], &["--air-f=", "--f-adj="]).unwrap_or_else(|e| {
+        eprintln!("run_cond: {e}");
         eprintln!("usage: run_cond CASE_DIR [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]");
+        eprintln!("       run_cond --psat CASE_DIR T_K");
         std::process::exit(2);
-    };
+    });
+    let dir = &dir;
+    if let Some(s) = rustevap::evap::knobs::active_summary() {
+        eprintln!("run_cond: WARNING: {s}");
+    }
     let air_dp = AirDpOptions::from_args(&args).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
@@ -45,6 +51,9 @@ fn main() {
             println!("air rows   {:?}", c.t_air_rows.iter().map(|t| format!("{:.1}", t - 273.15)).collect::<Vec<_>>());
             println!("inlets     {:?} kg/h", c.m_inlets.iter().map(|m| format!("{:.1}", m * 3600.0)).collect::<Vec<_>>());
             println!("passes     {}", c.passes);
+            for w in &r.warnings {
+                println!("WARNING    {w}");
+            }
             match &r.air_dp {
                 Ok(dp) => println!(
                     "air dP     {:.1} Pa (not in EVAP-COND; friction {:.1}, accel {:.1}; {})",

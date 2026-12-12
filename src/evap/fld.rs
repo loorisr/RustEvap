@@ -12,8 +12,8 @@ use crate::evap::eos_gen::{Cp0, Pure, Term};
 /// Directory of the fluid files for a table at `table_path`: `FLUIDS/`
 /// next to the table's directory (EVAP-COND layout), then `$EVAP_FLUIDS`,
 /// then `FLUIDS/` at the crate root.
-pub fn find_dir(table_path: &str) -> Option<PathBuf> {
-    let p = Path::new(table_path);
+pub fn find_dir(table_path: &Path) -> Option<PathBuf> {
+    let p = table_path;
     let mut c = Vec::new();
     if let Some(d) = p.parent() {
         c.push(d.join("FLUIDS"));

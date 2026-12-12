@@ -70,17 +70,19 @@ thread_local! {
         const { std::cell::RefCell::new((false, None)) };
 }
 
-/// Enables air-state carry-over for as long as the guard lives.
-pub struct AirStateGuard;
+/// Enables air-state carry-over for as long as the guard lives, starting
+/// from no carried state; the enclosing state (a nested solve) is restored
+/// when the guard is dropped.
+pub struct AirStateGuard(Option<(bool, Option<Vec<(f64, f64)>>)>);
 impl AirStateGuard {
     pub fn begin() -> Self {
-        AIR_STATE.with(|s| *s.borrow_mut() = (true, None));
-        AirStateGuard
+        AirStateGuard(Some(AIR_STATE.with(|s| s.replace((true, None)))))
     }
 }
 impl Drop for AirStateGuard {
     fn drop(&mut self) {
-        AIR_STATE.with(|s| *s.borrow_mut() = (false, None));
+        let old = self.0.take().unwrap_or((false, None));
+        AIR_STATE.with(|s| *s.borrow_mut() = old);
     }
 }
 
@@ -194,19 +196,23 @@ impl Drop for FastBalanceGuard {
     }
 }
 
-/// Enables circuit-flow carry-over for as long as the guard lives.
-pub struct FlowStateGuard;
+/// Enables circuit-flow carry-over for as long as the guard lives, starting
+/// from no carried state; the enclosing state (a nested solve, e.g. the
+/// mode 3 pre-solve of mode 7) is restored when the guard is dropped.
+pub struct FlowStateGuard(Option<((bool, Option<Vec<f64>>), Option<RowCarry>)>);
 impl FlowStateGuard {
     pub fn begin() -> Self {
-        FLOW_STATE.with(|s| *s.borrow_mut() = (true, None));
-        ROW_STATE.with(|s| *s.borrow_mut() = None);
-        FlowStateGuard
+        let flow = FLOW_STATE.with(|s| s.replace((true, None)));
+        let row = ROW_STATE.with(|s| s.replace(None));
+        FlowStateGuard(Some((flow, row)))
     }
 }
 impl Drop for FlowStateGuard {
     fn drop(&mut self) {
-        FLOW_STATE.with(|s| *s.borrow_mut() = (false, None));
-        ROW_STATE.with(|s| *s.borrow_mut() = None);
+        if let Some((flow, row)) = self.0.take() {
+            FLOW_STATE.with(|s| *s.borrow_mut() = flow);
+            ROW_STATE.with(|s| *s.borrow_mut() = row);
+        }
     }
 }
 

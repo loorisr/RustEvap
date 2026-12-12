@@ -19,8 +19,10 @@ conditions.
   temperature with superheat or outlet quality, imposed flow rate with inlet
   pressure or saturation temperature, minimum superheat per tube.
 - **Coils**: up to five rows of different widths, branched circuits,
-  multi-slab coils (experimental), plain / wavy / lanced / louver fins, smooth / grooved /
-  micro-fin tubes, vertical air velocity profiles.
+  multi-slab coils (experimental), plain / wavy / lanced / louver fins, smooth and rifled (grooved)
+  tubes (EVAP tube types 1 and 2; type 3, micro-fin with an explicit fin
+  height and angle, is rejected: EVAP 5.0 does not read those parameters
+  from the `.DAT`), vertical air velocity profiles.
 - **Refrigerants**: R32 (built in), R410A, R134a, R22, R1234yf, R404A, R407C,
   R454B, R452B, R507A, R513A, R152a and propane; other pure fluids can be
   added with `tools/gen_evp.py` (CoolProp).
@@ -69,8 +71,8 @@ flow +0.5 % instead of −0.3 %).
 Below the lowest pressure of its tables EVAP calls REFPROP directly. The
 port can use optional low-pressure tables instead (`data/fluids/<F>.low.evp`,
 pure fluids only), generated locally from an EVAP-COND installation with
-`tools/gen_low_tables.sh`. Only the R32 one is shipped (and embedded in
-the web interface); without them a
+`tools/gen_low_tables.sh`. Tables are shipped for R32 (also embedded in
+the web interface), R22, R134a, R1234yf, R152a and Propane; without one a
 solve that leaves the table stops with an error, as in one case of the
 comparison above.
 
@@ -98,10 +100,24 @@ It prints the capacities, flow rate, pressures and superheat, and writes
 `Results/SI.RES`, `Results/EVAP.RES` (per-tube table) and `Results/BT.RES`
 (English units) unless `--no-write` is given.
 
+The input files may also sit at the case root instead of `HX/`, and their
+names are matched without regard to case (`EVAP.DAT`). Unknown options are
+rejected. Input values are checked (relative humidity as a fraction 0–1,
+positive pressures and dimensions...) before the solve.
+
+The shipped tables are looked up in `$RUSTEVAP_DATA`, then in `data/fluids/`
+next to the executable or up to three levels above it, in the current
+directory, and finally in the source tree the binary was built from, so the
+binaries work from any directory.
+
 Environment switches:
 
 - `FLUID=R410A` picks a table from `data/fluids/` when the case has no
   `TABLE/table.evp`;
+- the other variables the engine reads are diagnostics, and many of them
+  change the model (the full list is `rustevap::evap::knobs::KNOWN`). When
+  any of them is set, `run_evap` and `run_cond` print a warning naming it,
+  and `SI.RES` ends with the same warning;
 - like EVAP, the coil is evaluated once per solver step, the circuit flows
   being rebalanced between passes; `FLOW_SPLIT_OUTER=1` restores the former
   converged circuit flow redistribution (about 6 to 10 times slower).
@@ -167,9 +183,12 @@ Tabs:
   EVAP-COND equivalent, inlet as option 12 and the flow solved: 13 imposes
   the heat rejected, 14 the outlet saturation temperature (i.e. the
   refrigerant pressure drop).
-  Both sides share the air flow adjustment switch (temperature and pressure
-  correction of the air flow, off by default) and the default atmospheric
-  pressure (1013.25 hPa). An error caused by a state leaving the property
+  Both sides share the air flow adjustment switch (off by default) and the
+  default atmospheric pressure (1013.25 hPa). As measured on EVAP-COND, the
+  evaporator applies a constant factor 0.9786 to the air flow whatever the air
+  temperature and pressure, and the condenser keeps the per-tube air flows
+  uncorrected, so the switch does not change the condenser result
+  (`COND_AIR_CORR=1` applies the `(P/101.325 · 299.82/T)^0.64` law to them). An error caused by a state leaving the property
   table is reported with the table's range. As in EVAP-COND, the refrigerant enters at the tubes shown as
   circuit outlets in the Coil tab. Coils with merging circuits (imported
   from a condenser `.dat`) are accepted by the condenser only.
@@ -364,7 +383,7 @@ Kim's coils: 15–17 % (louver), 22–42 % (lanced).
 | `examples/` | EVAP-COND sample cases, benchmark example |
 | `tests/data/` | Coils and cases used by the tests |
 | `tools/gen_evp.py` | Table generator for other pure fluids (CoolProp) |
-| `tools/gen_low_tables.sh` | Low-pressure tables from NIST TableGen 2 (EVAP-COND install); R32 shipped |
+| `tools/gen_low_tables.sh` | Low-pressure tables from NIST TableGen 2 (EVAP-COND install); six pure fluids shipped |
 | `Coil1.DAT` | Default coil of the web interface (3 rows × 30 tubes, 5 circuits) |
 
 ## License
