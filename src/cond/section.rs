@@ -6,7 +6,7 @@
 
 use crate::evap::geom::CoilGeometry;
 use crate::evap::refrig::{h_single_mf, msh_dp, msh_dp_phases, single_phase_groove_mult};
-use crate::evap::section::{cp_at, gen_eos_cp, ua_series};
+use crate::evap::section::{cp_at, gen_eos, ua_series};
 use crate::evap::table::Table;
 
 /// REAL*4 constant widened to REAL*8, as in EVAP-COND.
@@ -208,7 +208,7 @@ pub fn effectiveness(kind: i32, cp_ref: f64, cp_air: f64, mdot: f64, m_air: f64,
 pub fn cp_tv(table: &Table, p: f64, t: f64, v: f64, vapor: bool) -> Result<f64, String> {
     if table.fluid.eq_ignore_ascii_case("R32") {
         Ok(crate::evap::eos::cvcp(t, 1.0 / v).1 / table.mm)
-    } else if let Some(eos) = gen_eos_cp(table) {
+    } else if let Some(eos) = gen_eos(table) {
         Ok(eos.cvcp(t, 1.0 / v).1 / table.mm)
     } else if !crate::knob_set!("COND_CP_SATROW") {
         // EVAP-COND evaluates the cp of the fluid's equation of state at
@@ -234,7 +234,7 @@ pub fn cp_tv(table: &Table, p: f64, t: f64, v: f64, vapor: bool) -> Result<f64, 
 /// (the node interpolation of `cp_tv` would mix two rows lying on either
 /// side of the saturation temperature).
 pub fn cp_tv_sat(table: &Table, p: f64, t: f64, v: f64, vapor: bool) -> Result<f64, String> {
-    if table.fluid.eq_ignore_ascii_case("R32") || gen_eos_cp(table).is_some() {
+    if table.fluid.eq_ignore_ascii_case("R32") || gen_eos(table).is_some() {
         return cp_tv(table, p, t, v, vapor);
     }
     table
@@ -982,7 +982,7 @@ pub struct PhaseCp {
 
 pub fn phase_cp(table: &Table, p: f64, t: f64, vl: f64, vv: f64, xv: &[f64; 6]) -> Result<PhaseCp, String> {
     if table.comp_mm.len() >= 2 && !crate::knob_set!("COND_MIX_BULK") {
-        if let Some(eos) = gen_eos_cp(table) {
+        if let Some(eos) = gen_eos(table) {
             let sat = table.sat_t(t, false).map_err(|e| format!("SATT: {}", e.0))?;
             let (mm_l, mm_v) = table.phase_mm(&sat.comp, xv);
             let liq = eos.at_x(&sat.comp).ok_or("liquid composition")?;

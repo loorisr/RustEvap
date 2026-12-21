@@ -77,7 +77,7 @@ impl TwoPhaseProps {
         let is_r32 = table.fluid.eq_ignore_ascii_case("R32");
         // φ⁰(2,0) depends on T only: shared by the two phases.
         let phi0 = if is_r32 { eos::phi0_20(f.t) } else { 0.0 };
-        let gen = crate::evap::section::gen_eos(table).filter(|_| !crate::knob_set!("NO_EOS_CP") && !crate::knob_set!("NO_EOS_REFRIG"));
+        let gen = crate::evap::section::gen_eos(table);
         let cp_l = if is_r32 {
             eos::cvcp_with_phi0(f.t, 1.0 / f.vl, phi0).1 / table.mm
         } else if let Some(e) = gen {
@@ -225,7 +225,7 @@ pub fn jung_didion_mf(
                 * pr_l.powf(0.533)
                 * (cfg.k_l / db)
                 * n;
-            if table.comp_mm.is_empty() || crate::knob_set!("NO_FMIX") {
+            if table.comp_mm.is_empty() {
                 return conv + nucl;
             }
             let fl = match table.pq_flash(p, xbar.clamp(1.0e-4, 0.9999), table.pc) {

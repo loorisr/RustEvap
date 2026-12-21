@@ -32,7 +32,6 @@ fn run(bin: &str, args: &[&str], cwd: &Path) -> std::process::Output {
         .args(args)
         .current_dir(cwd)
         .env_remove("FLUID")
-        .env_remove("PARALLEL")
         .env_remove("RUSTEVAP_DATA")
         .output()
         .unwrap()
@@ -110,10 +109,10 @@ fn active_switch_is_reported() {
     let case = root().join("tests/data/warm");
     let out = Command::new(EVAP)
         .args([case.to_str().unwrap(), "--no-write"])
-        .env("PARALLEL", "1")
+        .env("BAL_FAST", "1")
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("PARALLEL=1"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BAL_FAST=1"));
 }
 
 #[test]

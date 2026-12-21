@@ -359,19 +359,14 @@ pub struct EvapSectionOut {
 /// fraction is computed and the remainder of the section is returned to
 /// the caller (superheat). `geom` describes the **whole tube** (areas,
 /// length L, row film).
-/// Whether the dryout enthalpy comes from the equation of state
-/// (REFPROP ENTHAL in EVAP), only ported for R32. `DRYOUT_H_TABLE=1`
-/// forces the table value.
-/// Equation of state of a fluid other than R32 (`NO_EOS_CP` keeps the
-/// table heat capacities, `NO_EOS_GEN` every table property).
+/// Equation of state of a fluid other than R32.
 pub(crate) fn gen_eos(table: &Table) -> Option<&'static crate::evap::eos_gen::Eos> {
     crate::evap::eos_gen::for_table(table)
 }
 
-pub(crate) fn gen_eos_cp(table: &Table) -> Option<&'static crate::evap::eos_gen::Eos> {
-    gen_eos(table).filter(|_| !crate::knob_set!("NO_EOS_CP"))
-}
-
+/// Whether the dryout enthalpy comes from the equation of state
+/// (REFPROP ENTHAL in EVAP), only ported for R32. `DRYOUT_H_TABLE=1`
+/// forces the table value.
 fn eos_dryout(table: &Table) -> bool {
     table.fluid.eq_ignore_ascii_case("R32") && !crate::knob_set!("DRYOUT_H_TABLE")
 }
@@ -606,7 +601,7 @@ pub fn two_phase_evap(
             .map_err(|e| format!("SAT_P(section): {}", e.0))?;
         let cp_v = if table.fluid.eq_ignore_ascii_case("R32") {
             crate::evap::eos::cvcp(dew.t, 1.0 / dew.vv).1 / mm
-        } else if let Some(eos) = gen_eos_cp(table) {
+        } else if let Some(eos) = gen_eos(table) {
             eos.cvcp(dew.t, 1.0 / dew.vv).1 / mm
         } else {
             table
@@ -981,7 +976,7 @@ pub(crate) fn cp_at(table: &Table, p: f64, t: f64) -> Result<(f64, f64, f64), St
     let cp = if table.fluid.eq_ignore_ascii_case("R32") {
         let rho = if eos_v { crate::evap::eos::rho_tp(t_use, p, 1.0 / v).filter(|r| (r * v - 1.0).abs() < 0.05).unwrap_or(1.0 / v) } else { 1.0 / v };
         crate::evap::eos::cvcp(t_use, rho).1 / table.mm
-    } else if let Some(eos) = gen_eos_cp(table) {
+    } else if let Some(eos) = gen_eos(table) {
         let rho = if eos_v { eos.rho_tp(t_use, p, 1.0 / v).filter(|r| (r * v - 1.0).abs() < 0.05).unwrap_or(1.0 / v) } else { 1.0 / v };
         eos.cvcp(t_use, rho).1 / table.mm
     } else {
@@ -1013,7 +1008,7 @@ fn cp_at_vapor_root(table: &Table, p: f64, t: f64, dew: (f64, f64)) -> Option<(f
         let r = crate::evap::eos::rho_tp(t, p, 1.0 / v0)?;
         (r, crate::evap::eos::cvcp(t, r).1)
     } else {
-        let eos = gen_eos_cp(table)?;
+        let eos = gen_eos(table)?;
         let r = eos.rho_tp(t, p, 1.0 / v0)?;
         (r, eos.cvcp(t, r).1)
     };
@@ -1086,7 +1081,7 @@ pub fn superheated_pv(
     // Properties at the unclamped temperatures (vapor root of the equation
     // of state); `SUPERHEAT_TCLAMP=1` clamps them at T_dew + 0.05 K (old).
     let no_clamp = !crate::knob_set!("SUPERHEAT_TCLAMP")
-        && (table.fluid.eq_ignore_ascii_case("R32") || gen_eos_cp(table).is_some());
+        && (table.fluid.eq_ignore_ascii_case("R32") || gen_eos(table).is_some());
     let mut t_out = (t_in + 1.0).max(t_min);
     let mut h_out = h_in;
     let mut q = 0.0;
@@ -1276,7 +1271,7 @@ pub fn single_phase(
         .map_err(|e| format!("TRNPRP: {}", e.0))?;
     let cp = if table.fluid.eq_ignore_ascii_case("R32") {
         crate::evap::eos::cvcp(t_props, if vapor { 1.0 / sat.vv } else { 1.0 / sat.vl }).1 / table.mm
-    } else if let Some(eos) = gen_eos_cp(table) {
+    } else if let Some(eos) = gen_eos(table) {
         eos.cvcp(t_props, if vapor { 1.0 / sat.vv } else { 1.0 / sat.vl }).1 / table.mm
     } else {
         table

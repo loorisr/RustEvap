@@ -297,9 +297,7 @@ impl Table {
         let txt = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut tb = Self::parse(&txt).map_err(|e| format!("{}: {e}", path.display()))?;
         tb.fluids_dir = crate::evap::fld::find_dir(path);
-        if !crate::knob_set!("NO_LOW_TABLE") {
-            tb.attach_low(path);
-        }
+        tb.attach_low(path);
         Ok(tb)
     }
 
@@ -310,7 +308,7 @@ impl Table {
     /// generator rebuilds R32.evp byte for byte). Looked up next to the
     /// table, then in data/fluids/. Pure fluids only (mixture transport
     /// properties do not generate). Tables are shipped for R32, R22, R134a,
-    /// R1234yf, R152a and Propane: without one the port behaves as before. `NO_LOW_TABLE=1` disables them.
+    /// R1234yf, R152a and Propane: without one the port behaves as before.
     pub fn attach_low(&mut self, path: &std::path::Path) {
         let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let name = format!("{}.low.evp", self.fluid);

@@ -606,7 +606,7 @@ pub fn for_table(table: &crate::evap::table::Table) -> Option<&'static Eos> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Option<&'static Eos>>>> = OnceLock::new();
-    if crate::knob_set!("NO_EOS_GEN") || table.fluid.eq_ignore_ascii_case("R32") {
+    if table.fluid.eq_ignore_ascii_case("R32") {
         return None;
     }
     let key = table.fluid.to_ascii_uppercase();
@@ -620,11 +620,7 @@ pub fn for_table(table: &crate::evap::table::Table) -> Option<&'static Eos> {
     let v = builtin
         .or_else(|| {
             // REFPROP fluid files of the table (FLUIDS/ next to it, as
-            // EVAP-COND ships them). `NO_EOS_FLD=1` keeps the table
-            // properties for the fluids without a built-in equation.
-            if crate::knob_set!("NO_EOS_FLD") {
-                return None;
-            }
+            // EVAP-COND ships them).
             let dir = table.fluids_dir.as_ref()?;
             match Eos::from_files(dir, &table.fluid, &table.comp_w) {
                 Ok(e) => Some(e),

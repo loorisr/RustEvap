@@ -569,49 +569,6 @@ impl CoilGeometry {
         self.row_tubes.iter().all(|&n| n == self.n_tubes_row)
     }
 
-    /// Air-side upstream tube for the current geometry.
-    ///
-    /// In cross-flow, the air crosses the rows in the order 0, 1, ...
-    /// (or the reverse order in parallel mode). A tube with no counterpart in the
-    /// neighbouring row receives ambient air (`0`).
-    pub fn upstream(&self, tube: usize, parallel: bool) -> usize {
-        let row = self.row_of(tube);
-        let col = self.col_of(tube);
-        let slab = self.slab_of_row[row];
-        let first_row = self.slab_row_start[slab];
-        let last_row = self
-            .slab_row_start
-            .get(slab + 1)
-            .copied()
-            .unwrap_or(self.n_rows)
-            - 1;
-        if parallel {
-            if row < last_row && col < self.row_tubes[row + 1] {
-                self.row_start(row + 1) + col
-            } else if slab + 1 < self.n_slabs {
-                let next_first = self.slab_row_start[slab + 1];
-                if col < self.row_tubes[next_first] {
-                    self.row_start(next_first) + col
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        } else if row > first_row && col < self.row_tubes[row - 1] {
-            self.row_start(row - 1) + col
-        } else if slab > 0 {
-            let prev_last = first_row - 1;
-            if col < self.row_tubes[prev_last] {
-                self.row_start(prev_last) + col
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    }
-
     pub fn n_fins(&self) -> f64 {
         self.length / self.fin_pitch
     }
@@ -1316,12 +1273,6 @@ mod tests {
         assert_eq!(g.row_of(60), 2);
         assert_eq!(g.col_of(31), 0);
         assert_eq!(g.col_of(60), 9);
-        assert_eq!(g.upstream(31, false), 1);
-        assert_eq!(g.upstream(50, false), 20);
-        assert_eq!(g.upstream(51, false), 31);
-        assert_eq!(g.upstream(60, false), 40);
-        assert_eq!(g.upstream(1, false), 0);
-        assert_eq!(g.upstream(30, false), 0);
         assert_eq!(g.circuits.len(), 3);
     }
 

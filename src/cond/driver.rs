@@ -52,7 +52,7 @@ pub fn parse_opc(txt: &str) -> Result<CondOpc, String> {
         return Err("COND.opc: 9 lines expected".into());
     }
     let mode = lines[0].trim().parse::<i32>().map_err(|_| "COND.opc: mode".to_string())?;
-    Ok(CondOpc {
+    let opc = CondOpc {
         mode,
         t_air_c: value(lines[1])?,
         p_air: value(lines[2])?,
@@ -62,7 +62,26 @@ pub fn parse_opc(txt: &str) -> Result<CondOpc, String> {
         m_kgh: value(lines[6])?,
         iterate_subcooling: value(lines[7])? != 0.0,
         subcooling: value(lines[8])?,
-    })
+    };
+    // Same range checks as EVAP.OPC (`check_opc`).
+    if !(0.0..=1.0).contains(&opc.rh) {
+        let hint = if opc.rh > 1.0 && opc.rh <= 100.0 {
+            format!(" (COND.opc takes a fraction: write {} for {}%)", opc.rh / 100.0, opc.rh)
+        } else {
+            String::new()
+        };
+        return Err(format!("COND.opc: relative humidity {} outside 0..1{hint}", opc.rh));
+    }
+    if !(opc.p_air.is_finite() && opc.p_air > 0.0) {
+        return Err(format!("COND.opc: air pressure {} kPa must be > 0", opc.p_air));
+    }
+    if !(-100.0..=200.0).contains(&opc.t_air_c) {
+        return Err(format!("COND.opc: air temperature {} C outside -100..200", opc.t_air_c));
+    }
+    if !(opc.m_kgh.is_finite() && opc.m_kgh >= 0.0) {
+        return Err(format!("COND.opc: refrigerant flow {} kg/h is invalid", opc.m_kgh));
+    }
+    Ok(opc)
 }
 
 /// Parsed `cdset.txt`.
@@ -600,6 +619,17 @@ mod tests {
         let opc = parse_opc("12\na ,27.6\nb ,101.42\nc ,0.6\nd ,45\ne ,20.5\nf ,250\ng ,1\nh ,5\n").unwrap();
         assert_eq!(opc.mode, 12);
         assert!(opc.iterate_subcooling);
+        // Air temperature, air pressure, RH in percent, flow.
+        for (t, p, rh, m, msg) in [
+            (300.0, 101.42, 0.6, 250.0, "air temperature"),
+            (27.6, -5.0, 0.6, 250.0, "air pressure"),
+            (27.6, 101.42, 60.0, 250.0, "write 0.6 for 60%"),
+            (27.6, 101.42, 0.6, -1.0, "refrigerant flow"),
+        ] {
+            let txt = format!("12\na ,{t}\nb ,{p}\nc ,{rh}\nd ,45\ne ,20.5\nf ,{m}\ng ,1\nh ,5\n");
+            let e = parse_opc(&txt).unwrap_err();
+            assert!(e.contains(msg), "{e}");
+        }
         let set = parse_cdset("HTC ,3\t!1=Travis, 2=Shah, 3=Hajal\nadj ,0\nsec ,4\n").unwrap();
         assert_eq!((set.corr, set.airflow_adjust, set.n_sections), (3, false, 4));
     }
