@@ -241,7 +241,6 @@ pub fn solve_mode3(
     // the solver is stuck in a bracket narrower than its tolerance: every
     // remaining iteration redoes the same evaluation up to that noise.
     // Stopping keeps the result and saves the runs (31 → 11 on case 145).
-    // NO_STALL_STOP=1 restores the full 25 external iterations.
     let mut prev_state: Option<(Vec<u64>, Vec<f64>)> = None;
     // Out-of-table runs. At strong superheat or large Δp the tube pressure
     // can fall below the table (DOE 246 after ×1.25: 247 kPa; DOE 21 after
@@ -249,12 +248,10 @@ pub fn solve_mode3(
     // follows a step is then retried with half that step (mass, then
     // pressure); a failing first run is retried at 0.8 × flow (lower bound
     // of the EVAP internal flow step), at most 5 times.
-    // `NO_STEP_RETRY=1` propagates the error as before.
     let mut m_before_step: Option<f64> = None;
     let mut p_before_step: Option<f64> = None;
     let mut any_ok = false;
     let mut first_retries = 0;
-    let retry = !crate::knob_set!("NO_STEP_RETRY");
     'outer: for _outer in 0..25 {
         let mut solver_bits = vec![p_in.to_bits(), m.to_bits(), m_min.to_bits(), m_max.to_bits()];
         solver_bits.extend(sec4.state_bits());
@@ -266,7 +263,7 @@ pub fn solve_mode3(
                     .iter()
                     .zip(&state.1)
                     .all(|(a, b)| a.to_bits() == b.to_bits() || (a - b).abs() <= 1.0e-12 * a.abs().max(b.abs()));
-            if stalled && !crate::knob_set!("NO_STALL_STOP") {
+            if stalled {
                 break 'outer;
             }
         }
@@ -301,9 +298,6 @@ pub fn solve_mode3(
                         r
                     }
                     Err(e) => {
-                        if !retry {
-                            return Err(e);
-                        }
                         if crate::knob_set!("RUN_TRACE") {
                             eprintln!("run {n_runs} failed (m={m:.6} Pin={p_in:.2}): {e}");
                         }
@@ -403,7 +397,7 @@ pub fn solve_mode3(
                 }
                 // EVAP moves the bounds only when the coil evaluation
                 // converged.
-                if last_coil_ok || crate::knob_set!("OLD_EXT_BOUNDS") {
+                if last_coil_ok {
                     if d_sh > 0.0 && m_min <= m {
                         m_min = m;
                     }
@@ -419,14 +413,8 @@ pub fn solve_mode3(
             p_in = p_new.clamp(p_floor + 0.25, p_max - 0.25);
         }
         // External mass flow update (secant on superheat).
-        // Enthalpies of the last run, as EVAP (`OLD_EXT_BOUNDS=1`
-        // recomputes h_in at the updated P_in, as the port used to).
-        let (h_in, h_out) = if crate::knob_set!("OLD_EXT_BOUNDS") {
-            let h_in = h_at_px(table, p_in, x_in)?;
-            (h_in, h_in + last_q / (m * n_circ))
-        } else {
-            (last_h_in, last_h_out)
-        };
+        // Enthalpies of the last run, as EVAP.
+        let (h_in, h_out) = (last_h_in, last_h_out);
         m_before_step = Some(m);
         if crate::knob_set!("SOLVE_TRACE") {
             eprintln!(
@@ -442,8 +430,8 @@ pub fn solve_mode3(
             // EVAP reaches too (no result). On the DOE, solves that end with
             // a result stay below P_in − P_out = 0.75 P_out on this branch;
             // the 40 cases without a solution spent 70 % of the DOE time
-            // here. `NO_DP_STOP=1` keeps iterating as EVAP does.
-            if p_in - last_p_out > last_p_out && !crate::knob_set!("NO_DP_STOP") {
+            // here. EVAP keeps iterating.
+            if p_in - last_p_out > last_p_out {
                 return Err(format!(
                     "mode 3: no solution (refrigerant leaves at the air temperature, P_in {p_in:.1} kPa > 2 × P_out {last_p_out:.1} kPa)"
                 ));
@@ -454,14 +442,6 @@ pub fn solve_mode3(
             let d_sh = last_sh - sh_target;
             // The bounds are only moved in the pressure loop (above);
             // EVAP does not touch them here.
-            if crate::knob_set!("OLD_EXT_BOUNDS") {
-                if d_sh > 0.0 && m_min <= m {
-                    m_min = m;
-                }
-                if d_sh < 0.0 && last_sh > 0.0 && m <= m_max {
-                    m_max = m;
-                }
-            }
             let m_cand = m * (h_out - h_in) / (h_target - h_in);
             let m_new = if crate::knob_set!("SEC4_PER_CIRCUIT") {
                 sec4.update(m, d_sh, (m_cand - m).abs(), m_min, m_max, 1.0e-4)

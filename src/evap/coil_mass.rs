@@ -206,7 +206,7 @@ pub fn air_block_literal(
     let t_w_out = t_ref_out + q_ua2;
     // If W_air < min(W_s), dry surface → inlet/outlet
     // averages; otherwise weighting by the wet fraction.
-    let dry = w_air_in < lo && !crate::knob_set!("OLD_TSURF");
+    let dry = w_air_in < lo;
     let (t_surf, t_wall) = if dry {
         (0.5 * (t_s_in + t_s_out), 0.5 * (t_w_in + t_w_out))
     } else {
@@ -351,10 +351,10 @@ pub fn air_block_literal(
     q_lat = ql_new;
     // If T_air,out > T_air,in, all the
     // power is latent: q_lat = q, W_out = W_in − q/(ṁ·h_fg),
-    // T_air,out = T_air,in. NO_LAT_CAP=1 disables this cap.
+    // T_air,out = T_air,in.
     let lat_raw = q_lat;
     let mut t_out = t_air_in - (q - q_lat) / (m_air * cp);
-    if t_out > t_air_in && hfg_last > 0.0 && !crate::knob_set!("NO_LAT_CAP") {
+    if t_out > t_air_in && hfg_last > 0.0 {
         q_lat = q;
         w_out = w_air_in - q / (m_air * hfg_last);
         t_out = t_air_in;

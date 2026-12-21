@@ -256,7 +256,7 @@ pub fn evaluate(table: &Table, geo: &CoilGeometry, corr: i32, inp: &CoilIn) -> R
             let t_mean = if crate::knob_set!("COND_AIR_TIN") { t_air } else { 0.5 * (t_air + st[t].t_air_out) };
             let ap = air_props(AirMode::FromW, t_mean, inp.p_air, 0.0, w_in);
             let k_band = if crate::knob_set!("COND_KPROF") { k_prof[t] } else { 1.0 };
-            let htc = tube_air_htc(geo, t, k_band, m_air_tube[t], &ap, 0.0, 0.0, false)?;
+            let htc = tube_air_htc(geo, t, k_band, m_air_tube[t], &ap, 0.0, 0.0)?;
             // EVAP-COND lets no heat flow from the air to the refrigerant: when
             // the refrigerant enters below the air, the tube sees air at
             // 0.1 K under the refrigerant,
