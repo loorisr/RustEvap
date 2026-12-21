@@ -21,7 +21,9 @@ function niceTicks(lo, hi, n = 6) {
 }
 const decimalsFor = (ticks) => {
   const st = ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) : 1;
-  return st >= 1 ? 0 : Math.min(4, Math.ceil(-Math.log10(st)));
+  let d = 0;
+  while (d < 6 && Math.abs(st * 10 ** d - Math.round(st * 10 ** d)) > 1e-6) d++;
+  return d;
 };
 
 /** Adds a shared tooltip to the container. */

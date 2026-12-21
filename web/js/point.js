@@ -22,7 +22,13 @@ export function initPoint() {
     f.querySelectorAll('.m-solver').forEach((e) => { e.hidden = !m.solver; });
     document.getElementById('mode-hint').textContent = m.hint;
   };
-  const syncFluid = () => { state.fluid = f.elements.fluid?.value || 'R32'; };
+  let options = null;
+  const syncFluid = () => {
+    state.fluid = f.elements.fluid?.value || 'R32';
+    const now = JSON.stringify([state.fluid, airDpOptions()]);
+    if (options !== null && now !== options) emit('point-options', 'evap');
+    options = now;
+  };
   f.addEventListener('change', () => { syncMode(); syncFluid(); saveForm(); });
   syncMode();
   syncFluid();

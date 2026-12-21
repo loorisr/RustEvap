@@ -1826,6 +1826,18 @@ mod review_fixes {
         assert!(r.t_ref_in_c < r.t_sat_in_c - 2.0, "T_in {}", r.t_ref_in_c);
     }
 
+    /// A solve that does not converge still reports one state: the total is
+    /// the sum of its sensible and latent parts.
+    #[test]
+    fn unconverged_total_matches_its_parts() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let txt = std::fs::read_to_string(format!("{root}/../data/fluids/R407C.evp")).unwrap();
+        load_fluid("R407C", &txt, None).unwrap();
+        let r = simulate_req(&req(serde_json::json!({"fluid": "R407C", "mode": 3, "air_t_c": 5.0, "air_rh_pct": 90.0, "tsat_out_c": -5.0}))).unwrap();
+        assert_eq!(r.status, "warning", "the case must stay unconverged to test this");
+        assert!((r.q_total_w - r.q_sens_w - r.q_lat_w).abs() < 0.01 * r.q_total_w, "{} {} {}", r.q_total_w, r.q_sens_w, r.q_lat_w);
+    }
+
     /// A superheat target below 1 K no longer fails in the table flash.
     #[test]
     fn small_superheat_target() {

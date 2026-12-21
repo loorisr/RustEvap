@@ -1064,7 +1064,7 @@ pub fn solve_mode3_policy(
         }
         r
     };
-    match crate::evap::core::group_policy(geo) {
+    let (run, coil) = match crate::evap::core::group_policy(geo) {
         crate::evap::core::GroupPolicy::Always => solve(true),
         crate::evap::core::GroupPolicy::Never => solve(false),
         crate::evap::core::GroupPolicy::Fallback => {
@@ -1107,7 +1107,15 @@ pub fn solve_mode3_policy(
                 }
             }
         }
-    }
+    }?;
+    // A solve that stops early moves the flow or the pressure after its last
+    // evaluation: its Q would not be the one of the state returned.
+    let run = if (run.q_total - coil.q_total).abs() > 0.01 * coil.q_total.abs() {
+        run_from_coil(table, &coil, run.p_in, run.m_ref, run.n_runs)
+    } else {
+        run
+    };
+    Ok((run, coil))
 }
 
 pub fn solve(
