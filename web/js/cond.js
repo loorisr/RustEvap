@@ -52,7 +52,11 @@ export function initCond() {
     f.querySelectorAll('label.sc').forEach((e) => { e.hidden = !sc; });
     document.getElementById('cond-mode-hint').textContent = HINTS[m] || '';
   };
-  const syncFluid = () => { state.condFluid = f.elements.fluid.value || 'R32'; };
+  const syncFluid = () => {
+    const before = state.condFluid;
+    state.condFluid = f.elements.fluid.value || 'R32';
+    if (before && before !== state.condFluid) emit('point-options', 'cond');
+  };
   f.addEventListener('change', () => { sync(); syncFluid(); saveForm(); });
   sync();
   syncFluid();

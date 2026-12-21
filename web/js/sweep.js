@@ -9,6 +9,8 @@ import { fmt, h, download, store, csvNum, CAT } from './util.js';
 import { MODES, modeOf, imposedFlow, fillModeSelect } from './modes.js';
 
 const $ = (id) => document.getElementById(id);
+/** Number of a field; null when empty (`Number('')` would be 0). */
+const fieldNum = (el) => (!el || el.value.trim() === '' ? null : Number(el.value));
 const MAX_PTS = 400;
 
 // Engine inputs. `modes`: options in which the input is a setpoint.
@@ -39,7 +41,7 @@ const INPUTS = {
   sh: { label: 'Superheat', unit: 'K', d: 1, field: 'sh_k', mode: true, def: 5, from: 1, to: 15, step: 1 },
   xOut: { label: 'Outlet quality', unit: '–', d: 2, field: 'x_out_target', mode: true, def: 0.95, from: 0.8, to: 1, step: 0.02 },
   mref0: { label: 'Initial flow (solver start)', unit: 'kg/h', d: 0, field: 'mref_kgh_3', mode: true, def: 150 },
-  tsatIn: { label: 'Inlet Tsat', unit: '°C', d: 1, field: 'tsat_in_c', mode: true, def: -5, from: -15, to: 0, step: 1 },
+  tsatIn: { label: 'Inlet Tsat', unit: '°C', d: 1, field: 'tsat_in_c', mode: true, def: -4, from: -15, to: 0, step: 1 },
   pIn: { label: 'Inlet pressure', unit: 'kPa', d: 1, field: 'p_in_kpa', mode: true, def: 720, from: 500, to: 900, step: 20 },
   mref: { label: 'Imposed refrig. flow', unit: 'kg/h', d: 0, field: 'mref_kgh_6', mode: true, def: 150, from: 50, to: 300, step: 10 },
   xIn: { label: 'Inlet quality', unit: '–', d: 2, field: 'x_in', def: 0.2, from: 0.05, to: 0.5, step: 0.05 },
@@ -180,11 +182,14 @@ export function initSweep() {
   let rt;
   window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(renderAll, 200); });
   on('tab', (t) => { if (t === 'sweep' && S.results.length) renderAll(); });
-  on('coil', () => {
+  const outdated = () => {
     if (S.running) invalidate();
     else if (S.results.length) S.stale = true;
     updateInfo();
-  });
+  };
+  on('coil', outdated);
+  // The sweep takes its fluid and air pressure drop options from the Point tab.
+  on('point-options', (kind) => { if (isCond(S.mode) === (kind === 'cond')) outdated(); });
   renderControls();
   renderAll();
 }
@@ -247,9 +252,9 @@ function syncRange() {
 
 function onRange() {
   const r = S.range[S.varKey];
-  r.from = Number($('sw-from').value);
-  r.to = Number($('sw-to').value);
-  r.step = Number($('sw-step').value);
+  r.from = fieldNum($('sw-from'));
+  r.to = fieldNum($('sw-to'));
+  r.step = fieldNum($('sw-step'));
   invalidate();
   updateInfo();
 }
@@ -261,7 +266,7 @@ function renderFixed() {
     if (!d.modes.includes(S.mode) || k === S.varKey) continue;
     const input = h('input', { type: 'number', step: 'any', value: S.fixed[k] });
     input.addEventListener('change', () => {
-      S.fixed[k] = Number(input.value);
+      S.fixed[k] = fieldNum(input);
       invalidate();
     });
     box.append(h('label', {}, `${d.label} `, h('span', { class: 'u' }, d.unit), input));
@@ -289,8 +294,8 @@ function buildOutputs() {
 function takeCurrentPoint() {
   const f = $('point-form').elements;
   const cf = $('cond-form').elements;
-  const n = (name) => Number(f[name]?.value);
-  const cn = (name) => Number(cf[name]?.value);
+  const n = (name) => fieldNum(f[name]);
+  const cn = (name) => fieldNum(cf[name]);
   const fixed = { ...S.fixed };
   for (const [k, d] of Object.entries(INPUTS)) {
     const v = d.cond ? cn(d.cond) : n(d.field);
@@ -315,6 +320,8 @@ function takeCurrentPoint() {
 
 /** Swept variable values, or { error }. */
 function xValues() {
+  const empty = Object.entries(INPUTS).find(([k, d]) => k !== S.varKey && d.modes.includes(S.mode) && !Number.isFinite(S.fixed[k]));
+  if (empty) return { error: `Missing value: ${empty[1].label}` };
   const { from, to, step } = S.range[S.varKey];
   if (![from, to, step].every(Number.isFinite) || step <= 0) return { error: 'From, to and step must be numbers (step > 0)' };
   if (to < from) return { error: 'End must be greater than start' };
