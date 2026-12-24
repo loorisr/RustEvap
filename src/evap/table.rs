@@ -71,6 +71,50 @@ pub struct Table {
     /// Low-pressure extension table, used below `pmin` where EVAP calls
     /// REFPROP (see [`Table::attach_low`]).
     pub low: Option<Box<Table>>,
+    /// Row summaries that shorten the column searches (see [`RowIndex`]).
+    index: RowIndex,
+    /// Equation of state of the fluid, resolved on first use
+    /// (`eos_gen::for_table`).
+    pub(crate) eos: crate::evap::eos_gen::EosSlot,
+}
+
+/// Summaries of the pressure rows, computed once after the parsing. They
+/// only tell the lookup routines which columns cannot match, so that the
+/// original column-by-column searches start (and stop) next to the match:
+/// the columns selected, hence the results, are the same.
+#[derive(Debug, Clone, Default)]
+struct RowIndex {
+    /// Per pressure row: the temperatures of columns 1..=nh never decrease.
+    t_sorted: Vec<bool>,
+    /// Highest quality of columns 2..=j of the row (index `idx(i, j)`).
+    x_max_to: Vec<f64>,
+    /// Lowest quality of columns j..nh of the row (index `idx(i, j)`).
+    x_min_from: Vec<f64>,
+}
+
+impl RowIndex {
+    fn new(np: usize, nh: usize, t: &[f64], x: &[f64]) -> Self {
+        let mut r = RowIndex {
+            t_sorted: vec![false; np + 2],
+            x_max_to: vec![f64::NEG_INFINITY; x.len()],
+            x_min_from: vec![f64::INFINITY; x.len()],
+        };
+        for i in 1..=np {
+            let k0 = Table::idx(i, 0);
+            r.t_sorted[i] = t[k0 + 1..=k0 + nh].windows(2).all(|w| w[0] <= w[1]);
+            let mut m = f64::NEG_INFINITY;
+            for j in 2..=nh {
+                m = m.max(x[k0 + j]);
+                r.x_max_to[k0 + j] = m;
+            }
+            let mut m = f64::INFINITY;
+            for j in (1..nh).rev() {
+                m = m.min(x[k0 + j]);
+                r.x_min_from[k0 + j] = m;
+            }
+        }
+        r
+    }
 }
 
 /// "Invalid node" threshold. Value used by EVAP.
@@ -82,10 +126,36 @@ fn fnum(tok: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid number '{tok}'"))
 }
 
-/// Splits a Fortran line into tokens. The fields `0.xxxxD+03-0.yyyD-01`
-/// can be glued together when a number is negative.
+/// [`fnum`] without allocation, for the body of the table (some 130 000
+/// numbers).
+fn fnum_fast(tok: &str) -> Result<f64, String> {
+    let b = tok.as_bytes();
+    let mut buf = [0u8; 48];
+    let Some(out) = buf.get_mut(..b.len()) else { return fnum(tok) };
+    for (o, &c) in out.iter_mut().zip(b) {
+        *o = if c == b'D' || c == b'd' { b'E' } else { c };
+    }
+    // Same bytes but for an ASCII substitution: still valid UTF-8.
+    std::str::from_utf8(out)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .ok_or_else(|| format!("invalid number '{tok}'"))
+}
+
+/// Tokens of a Fortran line, as owned strings (header lines).
 fn tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // Infallible: the callback never returns an error.
+    let _ = for_each_token(line, |t| {
+        out.push(t.to_string());
+        Ok(())
+    });
+    out
+}
+
+/// Calls `f` on every token of a Fortran line. The fields
+/// `0.xxxxD+03-0.yyyD-01` can be glued together when a number is negative.
+fn for_each_token(line: &str, mut f: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     for w in line.split_whitespace() {
         // split at signs that follow a complete exponent "D+03"
         let b = w.as_bytes();
@@ -95,16 +165,17 @@ fn tokens(line: &str) -> Vec<String> {
             if k > start && (b[k] == b'-' || b[k] == b'+') {
                 let prev = b[k - 1];
                 if prev != b'D' && prev != b'd' && prev != b'E' && prev != b'e' {
-                    out.push(w[start..k].to_string());
+                    f(&w[start..k])?;
                     start = k;
                 }
             }
             k += 1;
         }
-        out.push(w[start..].to_string());
+        f(&w[start..])?;
     }
-    out
+    Ok(())
 }
+
 /// Directories searched for the shipped fluid tables, in order:
 /// `$RUSTEVAP_DATA` (a `data/fluids` directory), `data/fluids` next to the
 /// executable and one or two levels above it (`target/release/..`),
@@ -326,17 +397,22 @@ impl Table {
     /// embeds it). Returns false, leaving the table unchanged, when the text
     /// does not parse or is not an extension of this table.
     pub fn attach_low_text(&mut self, txt: &str) -> bool {
-        let Ok(low) = Self::parse(txt) else { return false };
-        if low.fluid.eq_ignore_ascii_case(&self.fluid)
-            && (low.mm - self.mm).abs() < 1.0e-6
-            && low.pmin < self.pmin
-            && low.pmax > self.pmin
-            && !low.log_p
-        {
-            self.low = Some(Box::new(low));
-            return true;
+        // Checked on the header, before reading the 2 MB of the grid: a
+        // condensing table starts above the low-pressure one, and
+        // `attach_low` tries several places.
+        let extends = |low: &Table| {
+            low.fluid.eq_ignore_ascii_case(&self.fluid)
+                && (low.mm - self.mm).abs() < 1.0e-6
+                && low.pmin < self.pmin
+                && low.pmax > self.pmin
+        };
+        match Self::parse_if(txt, extends) {
+            Ok(Some(low)) if !low.log_p => {
+                self.low = Some(Box::new(low));
+                true
+            }
+            _ => false,
         }
-        false
     }
 
     /// Lowest pressure the table covers, its low-pressure extension
@@ -353,6 +429,12 @@ impl Table {
 
     /// Reads the text content of a `table.evp` (no file access, usable in WASM).
     pub fn parse(txt: &str) -> Result<Table, String> {
+        Self::parse_if(txt, |_| true)?.ok_or_else(|| "property table rejected".to_string())
+    }
+
+    /// [`parse`](Self::parse), stopping after the header (`Ok(None)`) when
+    /// `wanted` refuses it; the table it receives has an empty grid.
+    fn parse_if(txt: &str, wanted: impl FnOnce(&Table) -> bool) -> Result<Option<Table>, String> {
         let lines: Vec<&str> = txt.lines().collect();
         let mut ln = 0usize;
         // "List-directed" read: each READ starts on a new
@@ -463,11 +545,26 @@ impl Table {
             tr3: vec![0.0; n],
             tr4: vec![0.0; n],
             low: None,
+            index: RowIndex::default(),
+            eos: Default::default(),
         };
+        if !wanted(&tb) {
+            return Ok(None);
+        }
+        let mut f: Vec<f64> = Vec::with_capacity(32);
         for i in 1..=np {
             for j in 1..=nh + 2 {
-                let r = read(26, &mut ln)?;
-                let f: Vec<f64> = r.iter().map(|s| fnum(s)).collect::<Result<_, _>>()?;
+                f.clear();
+                while f.len() < 26 {
+                    let line = lines.get(ln).ok_or_else(|| {
+                        format!("property table truncated: unexpected end of file at line {}", ln + 1)
+                    })?;
+                    for_each_token(line, |t| {
+                        f.push(fnum_fast(t)?);
+                        Ok(())
+                    })?;
+                    ln += 1;
+                }
                 let k = Self::idx(i, j);
                 tb.pgrid[i] = f[0];
                 tb.x[k] = f[1];
@@ -489,7 +586,8 @@ impl Table {
         }
         let flag = read(1, &mut ln)?;
         tb.log_p = flag[0].trim() != "0";
-        Ok(tb)
+        tb.index = RowIndex::new(np, nh, &tb.t, &tb.x);
+        Ok(Some(tb))
     }
 
     /// Lower pressure index.
@@ -526,10 +624,22 @@ impl Table {
         }
     }
 
+    /// First column of `from..=nh` of the pressure row `i` whose
+    /// temperature is not below `t` (the earlier ones cannot match a search
+    /// in T); `from` when the row is not sorted.
+    #[inline]
+    fn col_from_t(&self, i: usize, from: usize, t: f64) -> usize {
+        if !self.index.t_sorted[i] {
+            return from;
+        }
+        let row = &self.t[Self::idx(i, from)..=Self::idx(i, self.nh)];
+        from + row.partition_point(|&v| v < t)
+    }
+
     /// Linear interpolation on a pressure row `i` as a function of T,
     /// for two quantities.
     fn row_by_t(&self, i: usize, t: f64, a: &[f64], b: &[f64]) -> (f64, f64) {
-        for j in 1..=self.nh {
+        for j in self.col_from_t(i, 1, t)..=self.nh {
             let k = Self::idx(i, j);
             if self.t[k] < t {
                 continue;
@@ -774,64 +884,30 @@ impl Table {
             (&self.tr1, &self.tr2)
         };
         let wp = (p - self.pgrid[i]) / (self.pgrid[i + 1] - self.pgrid[i]);
-        let (a0, b0, a1, b1);
-        if nh < 2 {
-            a0 = 0.0;
-            b0 = 0.0;
-            a1 = 0.0;
-            b1 = 0.0;
-        } else {
-            // row i
-            let mut jlast = 0usize;
-            let mut res = None;
-            for j in 2..=nh {
-                let k = r0 + j;
-                if self.t[k] < t {
-                    if self.x[k] < BIG2 {
-                        jlast = j;
-                    }
-                } else if self.x[k] < BIG {
-                    let mut kp = k - 1;
-                    if BIG <= self.x[kp] {
-                        if jlast < 1 {
-                            return err;
-                        }
-                        kp = r0 + jlast;
-                    }
-                    let w = (t - self.t[kp]) / (self.t[k] - self.t[kp]);
-                    res = Some(((ta[k] - ta[kp]) * w + ta[kp], (tb[k] - tb[kp]) * w + tb[kp]));
-                    break;
+        // Values at T on the row starting at `r`; `rx` is the row whose
+        // qualities tell the valid nodes below T.
+        let on_row = |ir: usize, r: usize, rx: usize| -> R<(f64, f64)> {
+            for j in self.col_from_t(ir, 2, t)..=nh {
+                let k = r + j;
+                if self.t[k] < t || !(self.x[k] < BIG) {
+                    continue;
                 }
-            }
-            let (x0, y0) = res.unwrap_or((0.0, 0.0));
-            a0 = x0;
-            b0 = y0;
-            // row i+1 (the "jlast" test reads row i, as in the original)
-            let mut jlast = 0usize;
-            let mut res = None;
-            for j in 2..=nh {
-                let k = r1 + j;
-                if self.t[k] < t {
-                    if self.x[r0 + j] < BIG2 {
-                        jlast = j;
+                let mut kp = k - 1;
+                if BIG <= self.x[kp] {
+                    // Last valid node below T.
+                    match (2..j).rev().find(|&m| self.t[r + m] < t && self.x[rx + m] < BIG2) {
+                        Some(m) => kp = r + m,
+                        None => return err,
                     }
-                } else if self.x[k] < BIG {
-                    let mut kp = k - 1;
-                    if BIG <= self.x[kp] {
-                        if jlast < 1 {
-                            return err;
-                        }
-                        kp = r1 + jlast;
-                    }
-                    let w = (t - self.t[kp]) / (self.t[k] - self.t[kp]);
-                    res = Some(((ta[k] - ta[kp]) * w + ta[kp], (tb[k] - tb[kp]) * w + tb[kp]));
-                    break;
                 }
+                let w = (t - self.t[kp]) / (self.t[k] - self.t[kp]);
+                return Ok(((ta[k] - ta[kp]) * w + ta[kp], (tb[k] - tb[kp]) * w + tb[kp]));
             }
-            let (x1, y1) = res.unwrap_or((0.0, 0.0));
-            a1 = x1;
-            b1 = y1;
-        }
+            Ok((0.0, 0.0))
+        };
+        // Both rows test the qualities of row i, as in the original.
+        let (a0, b0) = on_row(i, r0, r0)?;
+        let (a1, b1) = on_row(i + 1, r1, r0)?;
         let a = a0 + (a1 - a0) * wp;
         let b = b0 + wp * (b1 - b0);
         if a < TINY || b < TINY {
@@ -1145,7 +1221,7 @@ impl Table {
         let dhs = hv - hl;
         // row i
         let mut found0 = None;
-        for j in 1..=nh {
+        for j in self.col_from_t(i, 1, t)..=nh {
             let k = r0 + j;
             if t <= self.t[k] && self.x[k - 1] < BIG && self.x[k] < BIG {
                 let w = (t - self.t[k - 1]) / (self.t[k] - self.t[k - 1]);
@@ -1165,7 +1241,7 @@ impl Table {
             found0.unwrap_or((0.0, 0.0, 0.0, 0.0, [0.0; 6], [0.0; 6]));
         // row i+1
         let mut found1 = None;
-        for j in 1..=nh {
+        for j in self.col_from_t(i + 1, 1, t)..=nh {
             let k = r1 + j;
             if t <= self.t[k] && self.x[k - 1] < BIG && self.x[k] < BIG {
                 let w = (t - self.t[k - 1]) / (self.t[k] - self.t[k - 1]);
@@ -1268,7 +1344,22 @@ impl Table {
             // Suffix 0: lower-pressure row, 1: upper-pressure row. `lo*`/`hi*`
             // are the candidate columns on either side of `q`, `q_lo`/`q_hi*`
             // the qualities there, `la`/`ua` and `lb`/`ub` the columns kept.
-            for j in 2..=nh {
+            // Columns outside `first..=last` bracket q on neither row.
+            let first = {
+                let above = |r: i64| {
+                    let r = r as usize;
+                    2 + self.index.x_max_to[r + 2..=r + self.nh].partition_point(|&m| !(m > q))
+                };
+                above(r0).min(above(r1)) as i64
+            };
+            let last = {
+                let below = |r: i64| {
+                    let r = r as usize;
+                    1 + self.index.x_min_from[r + 1..r + self.nh].partition_point(|&m| m < q)
+                };
+                below(r0).max(below(r1)) as i64
+            };
+            for j in first..=last {
                 // Fast path: when q is bracketed by neither row at column j,
                 // the state machine below leaves la/lb/ua/ub unchanged. Same
                 // comparisons as the machine, so NaN behaves identically.

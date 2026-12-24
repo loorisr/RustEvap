@@ -24,6 +24,7 @@ pub struct TwoPhaseProps {
     pub k_l: f64,
     pub mu_v: f64,
     pub k_v: f64,
+    /// Surface tension (N/m).
     pub sigma: f64,
 }
 
@@ -37,16 +38,14 @@ impl TwoPhaseProps {
     /// 0.6-1 % low near dryout. Pure fluid: same as [`at`](Self::at).
     /// `THOME_PHASE_MM=1` keeps the phase conversion.
     pub fn at_thome(table: &Table, p: f64, x: f64) -> Result<Self, String> {
-        let mut c = Self::at(table, p, x)?;
+        let (mut c, f) = Self::at_flash(table, p, x)?;
+        c.sigma = surface_tension(table, c.t, &f.xl);
         if table.comp_mm.is_empty()
             || crate::evap::section::gen_eos(table).is_none()
             || crate::knob_set!("THOME_PHASE_MM")
         {
             return Ok(c);
         }
-        let f = table
-            .pq_flash(p, x, table.pc)
-            .map_err(|e| format!("PQFLSH: {}", e.0))?;
         let (ml, mv) = table.phase_mm(&f.xl, &f.xv);
         let mm = table.mm;
         c.rho_l = mm / f.vl;
@@ -64,8 +63,31 @@ pub fn sigma_cs(table: &Table, t: f64) -> f64 {
     5.7 * 1.381e-23 * (6.022e26 / table.vc).powf(2.0 / 3.0) * ((table.tc - t) / table.tc).powf(1.26) * table.tc
 }
 
+/// Surface tension passed to Thome. It receives the REFPROP one (SURTEN):
+/// Mulero et al. (2012) model of the fluid file, 0.0131987 N/m for R32 at
+/// 260.71 K (DOE 187) against 0.01447 by corresponding states (h −0.4 %).
+/// `SIGMA_CS=1` keeps the corresponding-states value; fluids without
+/// coefficients too. `xl`: liquid composition of a mixture.
+fn surface_tension(table: &Table, t: f64, xl: &[f64; 6]) -> f64 {
+    if crate::knob_set!("SIGMA_CS") {
+        return sigma_cs(table, t);
+    }
+    crate::evap::eos_gen::surface_tension(&table.fluid, t)
+        .or_else(|| crate::evap::eos_gen::surface_tension_mix(&table.fluid, t, xl))
+        .unwrap_or_else(|| sigma_cs(table, t))
+}
+
 impl TwoPhaseProps {
     pub fn at(table: &Table, p: f64, x: f64) -> Result<Self, String> {
+        let (mut c, f) = Self::at_flash(table, p, x)?;
+        c.sigma = surface_tension(table, c.t, &f.xl);
+        Ok(c)
+    }
+
+    /// [`at`](Self::at) without the surface tension (left NaN), which
+    /// Jung-Didion does not use: it takes the corresponding-states value.
+    /// Also returns the flash of the point.
+    fn at_flash(table: &Table, p: f64, x: f64) -> Result<(Self, PqOut), String> {
         let f: PqOut = table
             .pq_flash(p, x, table.pc)
             .map_err(|e| format!("PQFLSH: {}", e.0))?;
@@ -75,11 +97,9 @@ impl TwoPhaseProps {
         // EVAP mass h_fg: h_v/M_v − h_l/M_l (phase molar masses).
         let h_fg = f.hv / mv - f.hl / ml;
         let is_r32 = table.fluid.eq_ignore_ascii_case("R32");
-        // φ⁰(2,0) depends on T only: shared by the two phases.
-        let phi0 = if is_r32 { eos::phi0_20(f.t) } else { 0.0 };
         let gen = crate::evap::section::gen_eos(table);
         let cp_l = if is_r32 {
-            eos::cvcp_with_phi0(f.t, 1.0 / f.vl, phi0).1 / table.mm
+            eos::cvcp(f.t, 1.0 / f.vl).1 / table.mm
         } else if let Some(e) = gen {
             // EVAP divides the molar cp by the PHASE molar mass: differs
             // from `mm` for mixtures. cp is evaluated at the liquid
@@ -92,7 +112,7 @@ impl TwoPhaseProps {
                 .ok_or_else(|| format!("CPL outside table ({})", table.fluid))?
         };
         let cp_v = if is_r32 {
-            eos::cvcp_with_phi0(f.t, 1.0 / f.vv, phi0).1 / table.mm
+            eos::cvcp(f.t, 1.0 / f.vv).1 / table.mm
         } else if let Some(e) = gen {
             let ph = e.at_x(&f.xv).filter(|_| !crate::knob_set!("CP_BULK_MM"));
             ph.as_ref().unwrap_or(e).cvcp(f.t, 1.0 / f.vv).1 / if crate::knob_set!("CP_BULK_MM") { table.mm } else { mv }
@@ -107,15 +127,7 @@ impl TwoPhaseProps {
         let (mu_v, k_v) = table
             .trnprp(f.t, p, table.pc, true)
             .map_err(|e| format!("TRNPRP vapor: {}", e.0))?;
-        // Thome receives the REFPROP surface tension (SURTEN): Mulero et al. (2012) model of the fluid
-        // file, 0.0131987 N/m for R32 at 260.71 K (DOE 187) against 0.01447
-        // by corresponding states (h −0.4 %). `SIGMA_CS=1` keeps the
-        // corresponding-states value; fluids without coefficients too.
-        let sigma = crate::evap::eos_gen::surface_tension(&table.fluid, f.t)
-            .or_else(|| crate::evap::eos_gen::surface_tension_mix(&table.fluid, f.t, &f.xl))
-            .filter(|_| !crate::knob_set!("SIGMA_CS"))
-            .unwrap_or_else(|| sigma_cs(table, f.t));
-        Ok(Self {
+        Ok((Self {
             t: f.t,
             rho_l,
             rho_v,
@@ -126,8 +138,8 @@ impl TwoPhaseProps {
             k_l,
             mu_v,
             k_v,
-            sigma,
-        })
+            sigma: f64::NAN,
+        }, f))
     }
 }
 
@@ -187,7 +199,7 @@ pub fn jung_didion_mf(
 ) -> Result<(f64, f64), String> {
     let x_bar = 0.5 * (x_in + x_out);
     let dx = (x_out - x_in).abs();
-    let cfg = TwoPhaseProps::at(table, p, x_bar)?;
+    let (cfg, _) = TwoPhaseProps::at_flash(table, p, x_bar)?;
 
     let g = mdot / (0.25 * std::f64::consts::PI * d * d);
     let pr_l = cfg.mu_l * cfg.cp_l / cfg.k_l;

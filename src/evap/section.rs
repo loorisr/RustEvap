@@ -1097,17 +1097,18 @@ pub fn superheated_pv(
     let mut mu_dp = f64::NAN;
     let mut vv_dp = f64::NAN;
 
+    // Inlet point, the same for every iteration.
+    let (cp0, mu0, k0) = match no_clamp.then(|| cp_at_vapor_root(table, p, t_in, dew_in)).flatten() {
+        Some(v) => v,
+        None => cp_at(table, p, t_in.max(t_min))?,
+    };
+
     for iter in 1..=400 {
         n_iter = iter;
         let nsub = (2.0 * (t_in - t_out).abs()) as usize;
         let nsub = nsub.max(4);
         let d_t = (t_in - t_out) / nsub as f64;
 
-        let t_in_c = t_in.max(t_min);
-        let (cp0, mu0, k0) = match no_clamp.then(|| cp_at_vapor_root(table, p, t_in, dew_in)).flatten() {
-            Some(v) => v,
-            None => cp_at(table, p, t_in_c)?,
-        };
         if crate::knob_set!("SUPERHEAT_UA_TRACE") {
             eprintln!("SUPERHEAT_CP0 t_in={t_in:.6} p={p:.4} cp={cp0:.6} k={k0:.6e} t_min={t_min:.5} p_loop={p_loop:.4} dew_in={:.5} root={:?}", dew_in.0, cp_at_vapor_root(table, p, t_in, dew_in).map(|v| v.0));
         }
