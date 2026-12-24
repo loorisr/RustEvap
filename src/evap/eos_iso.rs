@@ -69,7 +69,9 @@ pub(crate) struct Iso {
 }
 
 fn small_int(x: f64, n: usize) -> Option<usize> {
-    (x >= 0.0 && x < n as f64 && x.fract() == 0.0).then_some(x as usize)
+    // Not `fract`, a library call on the baseline x86-64.
+    let i = x as usize;
+    (i < n && i as f64 == x).then_some(i)
 }
 
 impl Iso {
