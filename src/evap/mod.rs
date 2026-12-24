@@ -9,6 +9,7 @@ pub mod distributor;
 pub mod driver;
 pub mod eos;
 pub mod eos_gen;
+mod eos_iso;
 pub mod fins;
 pub mod fld;
 pub mod knobs;

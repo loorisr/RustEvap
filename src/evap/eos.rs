@@ -4,6 +4,8 @@
 //!
 //! REFPROP convention: `phir(i, j)` = τ^i δ^j ∂^(i+j)φʳ/∂τ^i∂δ^j.
 
+use crate::evap::eos_iso;
+
 const TC: f64 = 351.255; // T reduction [K]
 const RHOC: f64 = 8.1500846; // ρ reduction [mol/L]
 pub const R: f64 = 8.3144598; // J/(mol K) — R CODATA 2014 imposed by REFPROP 10
@@ -43,6 +45,16 @@ pub struct Phir {
     pub p10: f64,
     pub p11: f64,
     pub p20: f64,
+}
+
+/// Runs `f` on the isotherm `t` (the terms of `TERMS`, as listed for the
+/// mixtures in `eos_gen`).
+fn with_isotherm<T>(t: f64, f: impl FnOnce(&eos_iso::Iso) -> T) -> T {
+    eos_iso::with_iso(|i| {
+        // 0: never given to an `Eos`.
+        i.set(0, t, TC, RHOC, std::iter::once((1.0, crate::evap::eos_gen::r32_terms())));
+        f(i)
+    })
 }
 
 pub fn phir(t: f64, rho: f64) -> Phir {
@@ -107,18 +119,13 @@ pub fn pressure(t: f64, rho: f64) -> f64 {
 /// Density [mol/L] at (T, P) by Newton on [`pressure`] from `rho0`
 /// (the root of the phase `rho0` lies in). `None` if it does not converge.
 pub fn rho_tp(t: f64, p: f64, rho0: f64) -> Option<f64> {
-    let fd = !crate::knob_set!("RHO_TP_ANALYTIC");
+    if !eos_iso::direct() {
+        return with_isotherm(t, |i| i.rho_at_p(p, rho0));
+    }
     let mut r = rho0;
     for _ in 0..50 {
-        // Central difference by default (EVAP-parity reference); with
-        // `RHO_TP_ANALYTIC=1`, dP/dρ = RT(1 + 2δφʳ_δ + δ²φʳ_δδ) from the same φʳ call.
-        let (f, d) = if fd {
-            let h = r * 1.0e-6;
-            (pressure(t, r) - p, (pressure(t, r + h) - pressure(t, r - h)) / (2.0 * h))
-        } else {
-            let ph = phir(t, r);
-            (r * R * t * (1.0 + ph.p01) - p, R * t * (1.0 + 2.0 * ph.p01 + ph.p02))
-        };
+        let h = r * 1.0e-6;
+        let (f, d) = (pressure(t, r) - p, (pressure(t, r + h) - pressure(t, r - h)) / (2.0 * h));
         if !(d > 0.0) {
             return None;
         }
@@ -179,7 +186,12 @@ pub fn cvcp(t: f64, rho: f64) -> (f64, f64) {
 }
 
 fn cvcp_with_phi0(t: f64, rho: f64, phi0_20: f64) -> (f64, f64) {
-    let f = phir(t, rho);
+    let f = if eos_iso::direct() {
+        let f = phir(t, rho);
+        eos_iso::IsoDer { p01: f.p01, p02: f.p02, p11: f.p11, p20: f.p20 }
+    } else {
+        with_isotherm(t, |i| i.derivatives(rho))
+    };
     let d12 = 1.0 + f.p01;
     let cv = -((phi0_20 + f.p20) * R);
     let l88 = d12 + f.p01 + f.p02;
@@ -219,6 +231,25 @@ pub fn h_tr(t: f64, rho: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The isotherm form gives the direct sums to rounding, and its density
+    /// root satisfies the pressure.
+    #[test]
+    fn isotherm_matches_direct_sums() {
+        for t in [215.0, 260.0, 290.0, 330.0] {
+            for rho in [0.01, 0.5, 2.0, 18.0, 24.0] {
+                let a = phir(t, rho);
+                let b = with_isotherm(t, |i| i.derivatives(rho));
+                for (a, b) in [(a.p01, b.p01), (a.p02, b.p02), (a.p11, b.p11), (a.p20, b.p20)] {
+                    assert!((a - b).abs() < 1e-12 * a.abs().max(1.0), "T {t} rho {rho}: {a} {b}");
+                }
+            }
+        }
+        for (t, p) in [(280.0, 800.0), (250.0, 200.0), (320.0, 1500.0)] {
+            let r = rho_tp(t, p, p / (R * t)).unwrap();
+            assert!((pressure(t, r) / p - 1.0).abs() < 1e-12);
+        }
+    }
 
     /// EVAP dryout enthalpies (DOE 194, R32): h_g at the dew point
     /// of the table, through the equation of state.
