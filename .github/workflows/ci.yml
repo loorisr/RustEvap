@@ -1,0 +1,38 @@
+name: CI
+
+# Clippy, tests and a WASM compile check: on every branch and on pull
+# requests from forks (a branch of this repository is already covered by its
+# own push). On main, pages.yml calls this workflow before it deploys.
+on:
+  push:
+    branches-ignore: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: WASM build check
+        run: cargo check -p evap_wasm --target wasm32-unknown-unknown
+
+      - name: Tests
+        run: cargo test --release --workspace
