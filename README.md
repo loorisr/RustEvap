@@ -123,6 +123,15 @@ Environment switches:
   converged circuit flow redistribution (about 6 to 10 times slower).
   `BAL_FAST=1` (fast mode) now gives the same result as the default.
 
+Options 1 and 3 (outlet superheat imposed) follow EVAP's own iteration, which
+does not always converge, mostly on cold points or long circuits. `run_evap`
+then reports the state it stops on, with a warning, as EVAP does. The web
+interface goes further: it solves the point again with a bracketed search on
+the flow (solver "Bisection", which can also be chosen directly), and says
+so. When there is no solution, the message tells why: the pressure drop
+limits the flow before the superheat falls to its target, or the outlet
+temperature asked for is above the air temperature.
+
 `examples/evap-cond/HX/` holds the sample coils and operating points shipped
 with EVAP-COND (`EVAP1n` … `EVAP8n`, `EVAPtut`, `COND11n`, `COND12n`); copy
 one pair to `EVAP.dat` / `EVAP.opc` (or `COND.dat` / `COND.opc`) to run it.
