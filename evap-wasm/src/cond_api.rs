@@ -389,6 +389,9 @@ fn simulate_cond_inner(req: &CondRequest, tb: &'static Table, fluid: &str) -> Re
     };
     let mut messages = Vec::new();
     let mut warn = false;
+    if r.searched {
+        messages.push("EVAP-COND's iteration left the property table from this start flow: exact flow search used instead".into());
+    }
     match outlet_state {
         "superheated" => {
             warn = true;
@@ -425,7 +428,7 @@ fn simulate_cond_inner(req: &CondRequest, tb: &'static Table, fluid: &str) -> Re
             "outlet subcooling {:.2} K instead of {:.2} K: {}",
             subcooling,
             req.subcooling_k,
-            if req.exact_subcooling {
+            if req.exact_subcooling || r.searched {
                 "no flow reaches the target"
             } else {
                 "EVAP-COND's iteration stopped early; the exact subcooling option searches the flow precisely"
@@ -757,6 +760,24 @@ mod tests {
 
     /// The exact option reaches the target where EVAP-COND's iteration
     /// stops early (low flow).
+    /// Neither a start flow beyond the flow limit nor liquid leaving close to
+    /// a cool air (within 5 K of the table end) prevents the solution.
+    #[test]
+    fn flow_searches_do_not_depend_on_the_start_flow() {
+        load("R134a");
+        let base = || CondRequest { fluid: "R134a".into(), n_sections: 4, corr: 1, ..req("COND11n.dat") };
+        let warm = |m: f64| CondRequest { air_flow_m3h: 4993.7, air_t_c: 15.2, tsat_in_c: 40.01, sh_k: 21.16, mref_kgh: m, subcooling_k: 4.75, ..base() };
+        let (a, b) = (simulate_cond_req(&warm(300.0)).unwrap(), simulate_cond_req(&warm(776.25)).unwrap());
+        assert!((a.subcooling_k - 4.75).abs() < 0.3 && (b.subcooling_k - 4.75).abs() < 0.3, "{} {}", a.subcooling_k, b.subcooling_k);
+        assert!((b.m_ref_kgh / a.m_ref_kgh - 1.0).abs() < 0.01, "{} {}", a.m_ref_kgh, b.m_ref_kgh);
+        assert!(b.messages.iter().any(|m| m.contains("exact flow search used")), "{:?}", b.messages);
+        let cool = CondRequest {
+            air_flow_m3h: 11196.8, air_t_c: 11.03, tsat_in_c: 26.35, sh_k: 11.6, mref_kgh: 700.36, subcooling_k: 1.39, exact_subcooling: true, ..base()
+        };
+        let r = simulate_cond_req(&cool).unwrap();
+        assert!((r.subcooling_k - 1.39).abs() < 0.05, "{}", r.subcooling_k);
+    }
+
     #[test]
     fn exact_subcooling() {
         load("R32");

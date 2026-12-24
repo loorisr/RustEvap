@@ -122,6 +122,9 @@ pub struct CondResult {
     pub subcooling: f64,
     /// Air-side pressure drop (not computed by EVAP-COND), or why it is missing.
     pub air_dp: Result<crate::evap::air_dp::AirDp, String>,
+    /// EVAP-COND's iteration left the property table: the result comes from
+    /// the exact flow search.
+    pub searched: bool,
     /// Outlet state and targets not reached (the flow search returns its
     /// closest evaluation without saying so), as the web interface reports.
     pub warnings: Vec<String>,
@@ -167,7 +170,7 @@ fn outcome(
     if coil.t_out < opc.t_air_c + 273.15 + 0.3 {
         warnings.push("very small refrigerant / air approach at the outlet".into());
     }
-    Ok(CondResult { coil, mdot, p_in, t_in, t_sat_in, t_sat_out, subcooling, air_dp, warnings })
+    Ok(CondResult { coil, mdot, p_in, t_in, t_sat_in, t_sat_out, subcooling, air_dp, searched: false, warnings })
 }
 
 /// Runs the case described by `opc` on the coil `geo`. With the
@@ -251,13 +254,20 @@ pub fn run_target(table: &Table, geo: &CoilGeometry, set: &CdSet, opc: &CondOpc,
         let c = evaluate(table, geo, set.corr, &CoilIn { mdot: m, ..base })?;
         outcome(table, geo, opc, c, m, p_in, t_in)
     };
+    let subcooling_flow = |sc: f64| solve_flow(&eval, base.mdot, |r| r.subcooling - sc, 1e-4, sc.max(1.0));
     // Each target is written as a gap that is positive when the flow must
     // rise: subcooling, outlet pressure fall with the flow, the heat
     // rejected grows with it.
     scale(match target {
         FlowTarget::Imposed => eval(base.mdot),
-        FlowTarget::SubcoolingEvapCond(sc) => iterate_subcooling(table, sc, base.mdot, h_in, &eval),
-        FlowTarget::Subcooling(sc) => solve_flow(&eval, base.mdot, |r| r.subcooling - sc, 1e-4, sc.max(1.0)),
+        // EVAP-COND's iteration has no way back from a start flow, or a step,
+        // that leaves the property table: the exact search takes over.
+        FlowTarget::SubcoolingEvapCond(sc) => iterate_subcooling(table, sc, base.mdot, h_in, &eval).or_else(|e| {
+            let mut r = subcooling_flow(sc).map_err(|_| e)?;
+            r.searched = true;
+            Ok(r)
+        }),
+        FlowTarget::Subcooling(sc) => subcooling_flow(sc),
         FlowTarget::Heat(q) => {
             let q = q / n_slabs;
             solve_flow(&eval, base.mdot, |r| q - r.coil.q, 1e-6 * q.abs().max(1e-3), q.abs().max(1e-3))
@@ -275,12 +285,39 @@ pub fn run_target(table: &Table, geo: &CoilGeometry, set: &CdSet, opc: &CondOpc,
 /// flow rises: bracketing from `m0` by factors of 1.25, then regula falsi
 /// (Illinois) with a bisection fallback, until |gap| < `tol`. A failed
 /// evaluation counts as "flow too high" (gap = −`fail`). When the target
-/// cannot be bracketed (between 1 % and 100 times `m0`), the evaluation
-/// closest to it is returned.
+/// cannot be bracketed (between 1 % and 100 times `m0`), or lies beyond the
+/// highest flow that can be evaluated, the closest evaluation is returned.
 pub fn solve_flow(
     eval: &dyn Fn(f64) -> Result<CondResult, String>,
     m0: f64,
     gap: impl Fn(&CondResult) -> f64,
+    tol: f64,
+    fail: f64,
+) -> Result<CondResult, String> {
+    // Closest evaluation on the low flow side, for a search that ends on a
+    // failed one: the flow limit is reached before the target. On the other
+    // side the target lies among flows that leave the table, and the error
+    // tells it.
+    let best: std::cell::RefCell<Option<CondResult>> = Default::default();
+    let eval = |m: f64| {
+        let r = eval(m);
+        if let Ok(r) = &r {
+            let mut b = best.borrow_mut();
+            if gap(r) > 0.0 && b.as_ref().is_none_or(|b| gap(r) < gap(b)) {
+                *b = Some(r.clone());
+            }
+        }
+        r
+    };
+    let r = bracket_flow(&eval, m0, &gap, tol, fail);
+    r.or_else(|e| best.take().ok_or(e))
+}
+
+/// Search of [`solve_flow`].
+fn bracket_flow(
+    eval: &dyn Fn(f64) -> Result<CondResult, String>,
+    m0: f64,
+    gap: &dyn Fn(&CondResult) -> f64,
     tol: f64,
     fail: f64,
 ) -> Result<CondResult, String> {

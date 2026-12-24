@@ -15,7 +15,10 @@ use crate::evap::core::evaluate_x_initial;
 use crate::evap::distributor;
 use crate::evap::geom::CoilGeometry;
 use crate::evap::opc::{load_evset, load_opc, Opc};
-use crate::evap::run::{check_outlet_below_air, solve_mode3, solve_mode3_robust, solve_mode6_with_coil, RunResult, Secant};
+use crate::evap::run::{
+    check_outlet_below_air, search_flow, search_flow_between, solve_mode3, solve_mode3_robust, solve_mode6_with_coil,
+    superheat_or_wetness, OutletGoal, RunResult, Secant,
+};
 use crate::evap::table::{fluid_table_path, Table};
 
 
@@ -559,6 +562,63 @@ pub fn solve_mode8(
     Ok((run, coil))
 }
 
+/// Option 8 for a user who wants the solution: [`solve_mode8`], then the
+/// bracketed search on the smallest superheat of the circuit outlets when the
+/// loops of EVAP end outside their tolerances. The flag tells that the result
+/// comes from the search. The case driver keeps [`solve_mode8`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_mode8_assisted(
+    table: &Table,
+    geo: &CoilGeometry,
+    air: AirInlet,
+    airflow: f64,
+    tsat_out_c: f64,
+    sh_out_c: f64,
+    x_in: f64,
+    m_init_kg_h: f64,
+    n_sections: usize,
+) -> Result<(RunResult, CoilResult, bool), String> {
+    let _group = crate::evap::core::GroupModeGuard::begin();
+    check_outlet_below_air(air, tsat_out_c, sh_out_c)?;
+    let targets = OutletTargets::for_mode(table, 8, None, Some(tsat_out_c), sh_out_c, None)?;
+    let p_target = table
+        .sat_t(tsat_out_c + 273.15, false)
+        .map_err(|e| format!("SAT_T(mode 8 outlet): {}", e.0))?
+        .p;
+    let min_sh = |c: &CoilResult| {
+        outlet_tubes(geo, c)
+            .into_iter()
+            .map(|i| {
+                let (_, t, _, x, p, _) = c.tubes[i - 1];
+                superheat_or_wetness(table, t, p, x)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let goal = OutletGoal {
+        gap: &|c| sh_out_c - min_sh(c),
+        name: "smallest superheat of the circuits",
+        tell: &|c| format!("{:.1} K instead of {sh_out_c:.1} K", min_sh(c).max(0.0)),
+    };
+    let first = solve_mode8(table, geo, air, airflow, tsat_out_c, sh_out_c, x_in, m_init_kg_h, n_sections);
+    if let Ok((run, coil)) = &first {
+        if targets.warnings(table, geo, coil, coil.p_out, run.sh_out).is_empty() {
+            return first.map(|(run, coil)| (run, coil, false));
+        }
+    }
+    let miss = |c: &CoilResult| {
+        let d = (goal.gap)(c).abs() + ((c.p_out - p_target).abs() - 0.5).max(0.0);
+        if d.is_finite() { d } else { f64::INFINITY }
+    };
+    match (first, search_flow(table, geo, air, airflow, p_target, &goal, x_in, m_init_kg_h, n_sections)) {
+        (Ok(a), Ok(b)) if miss(&a.1) < miss(&b.1) => Ok((a.0, a.1, false)),
+        (_, Ok(b)) => Ok((b.0, b.1, true)),
+        // Loops that end far from their targets do not leave a state worth
+        // showing: the search tells why there is no solution.
+        (Ok(a), Err(_)) if miss(&a.1) <= 2.0 => Ok((a.0, a.1, false)),
+        (_, Err(e)) => Err(e),
+    }
+}
+
 /// Circuit outlet tubes (all the tubes when the coil has no circuit table).
 fn outlet_tubes(geo: &CoilGeometry, coil: &CoilResult) -> Vec<usize> {
     if geo.circuits.is_empty() {
@@ -681,6 +741,26 @@ impl OutletTargets {
     }
 }
 
+/// Checks the latent heat of the coil: EVAP takes it from the humidity of the
+/// last row group, not from the tubes, and that overall balance can drift
+/// from them (dry coil with a large pressure drop, very low air flow).
+/// `Some((true, _))` when the split between sensible and latent makes no
+/// sense, `Some((false, _))` when the two accounts only disagree.
+pub fn latent_check(coil: &CoilResult) -> Option<(bool, String)> {
+    let share = 100.0 * coil.q_latent / coil.q_total;
+    let rows = 100.0 * coil.air_rows.iter().map(|r| r.q_latent).sum::<f64>() / coil.q_total;
+    if !(-3.0..=103.0).contains(&share) {
+        Some((
+            true,
+            format!("latent heat {share:.1} % of the capacity (EVAP's overall balance; the rows give {rows:.1} %): sensible, latent, outlet humidity and condensate not significant at this point"),
+        ))
+    } else if (share - rows).abs() > 5.0 {
+        Some((false, format!("latent heat {share:.1} % of the capacity by EVAP's overall balance, {rows:.1} % by the sum of the rows")))
+    } else {
+        None
+    }
+}
+
 /// Outlet target of modes 2/4: pressure or saturation temperature.
 #[derive(Clone, Copy, Debug)]
 pub enum OutTarget {
@@ -688,8 +768,9 @@ pub enum OutTarget {
     TsatOut(f64),
 }
 
-/// Modes 2/4: outlet target
-/// (P_out or Tsat_out) + outlet quality. 2×2 Newton on (P_in, flow rate).
+/// Modes 2/4: outlet target (P_out or Tsat_out) + outlet quality, by a
+/// bracketed search on the flow ([`search_flow`]). At a jump of the coil
+/// calculation the closest state is returned, for [`OutletTargets`] to report.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_mode_quality(
     table: &Table,
@@ -702,243 +783,63 @@ pub fn solve_mode_quality(
     m_init_kg_h: f64,
     n_sections: usize,
 ) -> Result<(RunResult, CoilResult), String> {
-    let (t_sat_out, p_out_target) = match target {
-        OutTarget::POut(p) => (
-            table
-                .sat_at_p(p, false)
-                .map_err(|e| format!("SAT_P(mode 2/4): {}", e.0))?
-                .t,
-            Some(p),
-        ),
-        OutTarget::TsatOut(t) => (t + 273.15, None),
+    let (tsat_out_c, p_target) = match target {
+        OutTarget::POut(p) => {
+            let t = table.sat_at_p(p, false).map_err(|e| format!("SAT_P(mode 2/4): {}", e.0))?.t;
+            (t - 273.15, p)
+        }
+        OutTarget::TsatOut(t) => {
+            let p = table.sat_t(t + 273.15, false).map_err(|e| format!("SAT_T(mode 2/4): {}", e.0))?.p;
+            (t, p)
+        }
     };
-    let p_sat_out = table
-        .sat_t(t_sat_out, false)
-        .map_err(|e| format!("SAT_T(mode 2/4): {}", e.0))?
-        .p;
-    // Seeded by the mode 3 solver (same coil, mixed SH ≈ 0.5 K).
-    let (mut p_in, mut m) = match solve_mode3(
-        table,
-        geo,
-        air,
-        airflow,
-        t_sat_out - 273.15,
-        0.5,
-        x_in,
-        m_init_kg_h,
-        n_sections,
-    ) {
-        Ok(s) => (s.p_in, s.m_ref),
-        Err(_) => (p_sat_out + 20.0, (m_init_kg_h / 3600.0).max(1.0e-8)),
+    check_outlet_below_air(air, tsat_out_c, 0.0)?;
+    // The quality saturates at 1: the outlet asked for is then the saturated
+    // vapor, without superheat.
+    let x_goal = if x_out_target >= 0.999 { 1.0 } else { x_out_target };
+    let wetness = |c: &CoilResult| superheat_or_wetness(table, c.t_ref_out, c.p_out, c.x_out);
+    let goal = OutletGoal {
+        gap: &|c| -50.0 * (1.0 - x_goal) - wetness(c),
+        name: "outlet",
+        tell: &|c| {
+            let sh = wetness(c);
+            let state = if sh >= 0.0 { format!("superheated by {sh:.1} K") } else { format!("at a quality of {:.3}", c.x_out) };
+            format!("{state} instead of a quality of {x_goal:.3}")
+        },
     };
-    let eval = |p: f64, m: f64| -> Result<(f64, f64, CoilResult), String> {
-        let coil = evaluate_x(table, geo, air, airflow, p, m, n_sections, x_in)?;
-        let sat_out = table
-            .sat_at_p(coil.p_out, false)
-            .map_err(|e| format!("SAT_P(mode 2/4 outlet): {}", e.0))?;
-        let r1 = match p_out_target {
-            Some(pt) => pt - coil.p_out,
-            None => sat_out.t - t_sat_out,
-        };
-        // For x_out = 1, EVAP targets **saturated vapour**: once the
-        // quality is clamped at 1, the residual must become the superheat (K), otherwise
-        // the solver stops on an arbitrary superheated point (SH 1.9 K
-        // observed in mode 2/4). Below 1, the quality is kept.
-        let r2 = if x_out_target >= 0.999 && coil.x_out >= 0.9999 {
-            coil.t_ref_out - sat_out.t
-        } else {
-            coil.x_out - x_out_target
-        };
-        Ok((r1, r2, coil))
-    };
-    let (mut r1, mut r2, mut coil) = eval(p_in, m)?;
-    // For x_out = 1, the residual becomes very steep (several K of
-    // superheat for 1 kg/h): the 2×2 Newton skips the root and oscillates
-    // between a wet state and a superheated state. The saturated-vapour
-    // boundary is solved directly by bisection on m, with an
-    // outer loop on p_in (P_out or Tsat_out target).
-    let mut saturated_best: Option<(f64, f64, f64, CoilResult)> = None;
-    if x_out_target >= 0.999 {
-        let orig_p = p_in;
-        let mut p = p_in;
-        let mut ms = m;
-        let mut prev: Option<(f64, f64)> = None;
-        for _outer in 0..10 {
-            // "Dry" bound (positive superheat) by decreasing m.
-            let mut ml = ms.max(1.0e-9);
-            let mut fl = match eval(p, ml) {
-                Ok((_, f, _)) => f,
-                Err(_) => break,
-            };
-            let mut ok = fl > 0.0;
-            for _ in 0..20 {
-                if fl > 0.0 {
-                    ok = true;
-                    break;
-                }
-                ml *= 0.7;
-                fl = match eval(p, ml) {
-                    Ok((_, f, _)) => f,
-                    Err(_) => break,
-                };
-            }
-            if !ok {
-                break;
-            }
-            // "Wet" bound (x < 1) by increasing m.
-            let mut mh = ml;
-            let mut okh = false;
-            for _ in 0..25 {
-                mh *= 1.3;
-                let fh = match eval(p, mh) {
-                    Ok((_, f, _)) => f,
-                    Err(_) => break,
-                };
-                if fh <= 0.0 {
-                    okh = true;
-                    break;
-                }
-            }
-            if !okh {
-                break;
-            }
-            let mut mc = ml;
-            let mut cc: Option<CoilResult> = None;
-            for _ in 0..30 {
-                let mid = 0.5 * (ml + mh);
-                let (_, f, c) = eval(p, mid)?;
-                mc = mid;
-                cc = Some(c);
-                if f.abs() < 1.0e-5 || (mh - ml) < 1.0e-8 {
-                    break;
-                }
-                if f > 0.0 {
-                    ml = mid;
-                } else {
-                    mh = mid;
-                }
-            }
-            let c = match cc {
-                Some(c) => c,
-                None => break,
-            };
-            let rp = if let Some(pt) = p_out_target {
-                pt - c.p_out
-            } else {
-                p_sat_out - c.p_out
-            };
-            if saturated_best
-                .as_ref()
-                .is_none_or(|b| rp.abs() < b.0)
-            {
-                saturated_best = Some((rp.abs(), p, mc, c));
-            }
-            if rp.abs() < 0.05 {
-                let (_, pp, mm, cc) = saturated_best.take().unwrap();
-                let run = run_from_coil(table, &cc, pp, mm, 1);
-                return Ok((run, cc));
-            }
-            let p_old = p;
-            let r_old = rp;
-            let pn = if let Some((p0, r0)) = prev {
-                let den = r_old - r0;
-                if den.abs() > 1.0e-9 {
-                    p - r_old * (p - p0) / den
-                } else {
-                    p + r_old
-                }
-            } else {
-                p + r_old
-            };
-            p = pn.clamp(0.5 * orig_p, 1.5 * orig_p);
-            ms = mc;
-            prev = Some((p_old, r_old));
-        }
-        if let Some((err, pp, mm, cc)) = saturated_best {
-            if err < 0.1 {
-                let run = run_from_coil(table, &cc, pp, mm, 1);
-                return Ok((run, cc));
-            }
-        }
-    }
-    let tol1 = if p_out_target.is_some() { 0.5 } else { 0.1 };
-    let tol2 = if x_out_target >= 0.999 { 0.02 } else { 0.005 };
-    for it in 0..60 {
-        if crate::knob_set!("MODE24_TRACE") {
-            eprintln!(
-                "m24 it={it} p={p_in:.3} m={:.5} r1={r1:+.4} r2={r2:+.4} x={:.5} t={:.3} tsat={:.3}",
-                m * 3600.0,
-                coil.x_out,
-                coil.t_ref_out,
-                table.sat_at_p(coil.p_out, false).map(|s| s.t).unwrap_or(f64::NAN)
-            );
-        }
-        if r1.abs() < tol1 && r2.abs() < tol2 {
-            break;
-        }
-        // Finer step near the x=1 boundary: the superheat residual
-        // varies by several K for 1 kg/h, a 5 % step skips the root.
-        let dp = (0.01 * p_in).max(0.05);
-        let dm = (0.005 * m).max(1.0e-9);
-        let (j11, j21, j12, j22) = match (eval(p_in + dp, m), eval(p_in, m + dm)) {
-            (Ok((r1p, r2p, _)), Ok((r1m, r2m, _))) => (
-                (r1p - r1) / dp,
-                (r2p - r2) / dp,
-                (r1m - r1) / dm,
-                (r2m - r2) / dm,
-            ),
-            _ => {
-                m *= if r2 < 0.0 { 0.8 } else { 1.2 };
-                if let Ok((nr1, nr2, nc)) = eval(p_in, m) {
-                    r1 = nr1;
-                    r2 = nr2;
-                    coil = nc;
-                }
-                continue;
-            }
-        };
-        let det = j11 * j22 - j12 * j21;
-        let (dp_new, dm_new) = if det.is_finite() && det.abs() > 1.0e-12 {
-            (
-                ((-r1 * j22 + r2 * j12) / det).clamp(-0.1 * p_in, 0.1 * p_in),
-                ((-r2 * j11 + r1 * j21) / det).clamp(-0.2 * m, 0.2 * m),
-            )
-        } else if j22.abs() > 1.0e-9 {
-            (0.0, (-r2 / j22).clamp(-0.2 * m, 0.2 * m))
-        } else {
-            (0.0, if r2 < 0.0 { -0.2 * m } else { 0.2 * m })
-        };
-        let mut lam = 1.0;
-        let mut ok = false;
-        while lam >= 1.0e-3 {
-            let pn = p_in + lam * dp_new;
-            let mn = m + lam * dm_new;
-            if pn > 0.0 && mn > 0.0 {
-                if let Ok((nr1, nr2, nc)) = eval(pn, mn) {
-                    p_in = pn;
-                    m = mn;
-                    r1 = nr1;
-                    r2 = nr2;
-                    coil = nc;
-                    ok = true;
-                    break;
-                }
-            }
-            lam *= 0.5;
-        }
-        if !ok {
-            break;
-        }
-    }
-    let run = run_from_coil(table, &coil, p_in, m, 1);
-    Ok((run, coil))
+    search_flow(table, geo, air, airflow, p_target, &goal, x_in, m_init_kg_h, n_sections)
 }
 
-/// Imposed inlet and outlet pressures, the flow rate is solved (secant on
-/// P_out, tolerance 0.01 kPa). Not an EVAP option: only the web
-/// interface's option 7 (inlet and outlet Tsat imposed) uses it.
+/// Imposed inlet and outlet pressures, the flow rate is solved: secant on
+/// P_out (tolerance 0.01 kPa), then a bracketed search when it ends elsewhere.
+/// Not an EVAP option: only the web interface's option 7 (inlet and outlet
+/// Tsat imposed) uses it.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_mode2_pressures(
+    table: &Table,
+    geo: &CoilGeometry,
+    air: AirInlet,
+    airflow: f64,
+    p_in: f64,
+    p_out_target: f64,
+    x_in: f64,
+    m_init: f64,
+    n_sections: usize,
+) -> Result<(RunResult, CoilResult), String> {
+    let first = secant_between_pressures(table, geo, air, airflow, p_in, p_out_target, x_in, m_init, n_sections);
+    if matches!(&first, Ok((r, _)) if (r.p_out - p_out_target).abs() < 0.01) {
+        return first;
+    }
+    let (m, coil, n_runs) = search_flow_between(table, geo, air, airflow, p_in, p_out_target, x_in, m_init, n_sections)?;
+    match first {
+        Ok(f) if (f.0.p_out - p_out_target).abs() <= (coil.p_out - p_out_target).abs() => Ok(f),
+        _ => Ok((run_from_coil(table, &coil, p_in, m, n_runs), coil)),
+    }
+}
+
+/// Secant of [`solve_mode2_pressures`].
+#[allow(clippy::too_many_arguments)]
+fn secant_between_pressures(
     table: &Table,
     geo: &CoilGeometry,
     air: AirInlet,
@@ -1345,8 +1246,9 @@ pub fn solve(
             ))
         }
     };
-    let warnings = OutletTargets::for_mode(table, opc.mode, opc.p_out_kpa, opc.t_sat_out_c, opc.sh_c.unwrap_or(5.0), opc.x_out_target)?
+    let mut warnings = OutletTargets::for_mode(table, opc.mode, opc.p_out_kpa, opc.t_sat_out_c, opc.sh_c.unwrap_or(5.0), opc.x_out_target)?
         .warnings(table, geo, &coil, run.p_out, run.sh_out);
+    warnings.extend(latent_check(&coil).filter(|c| c.0).map(|c| c.1));
     let mut run = run;
     let mut coil = coil;
     run.q_total *= n_slabs;

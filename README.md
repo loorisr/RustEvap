@@ -123,14 +123,21 @@ Environment switches:
   converged circuit flow redistribution (about 6 to 10 times slower).
   `BAL_FAST=1` (fast mode) now gives the same result as the default.
 
-Options 1 and 3 (outlet superheat imposed) follow EVAP's own iteration, which
-does not always converge, mostly on cold points or long circuits. `run_evap`
-then reports the state it stops on, with a warning, as EVAP does. The web
-interface goes further: it solves the point again with a bracketed search on
-the flow (solver "Bisection", which can also be chosen directly), and says
-so. When there is no solution, the message tells why: the pressure drop
-limits the flow before the superheat falls to its target, or the outlet
-temperature asked for is above the air temperature.
+Options 1, 3 and 8 (outlet superheat imposed) follow EVAP's own iteration,
+which does not always converge, mostly on cold points or long circuits.
+`run_evap` then reports the state it stops on, with a warning, as EVAP does.
+The web interface goes further: it solves the point again with a bracketed
+search on the flow (solver "Bisection", which can also be chosen directly for
+options 1 and 3), and says so. Options 2 and 4 (outlet quality imposed) use
+this search everywhere, `run_evap` included. When there is no solution, the
+message tells why: the pressure drop limits the flow before the outlet reaches
+its target, or the outlet temperature asked for is above the air temperature.
+
+The latent heat is EVAP's overall balance, which can drift from the sum of the
+rows on a dry coil or with a very low air flow. `run_evap` and the web
+interface print a warning when it makes no sense (below -3 % or above 103 % of
+the capacity); the web interface also notes a gap above 5 % of the capacity
+between the two accounts.
 
 `examples/evap-cond/HX/` holds the sample coils and operating points shipped
 with EVAP-COND (`EVAP1n` … `EVAP8n`, `EVAPtut`, `COND11n`, `COND12n`); copy
@@ -151,6 +158,11 @@ It prints the refrigerant flow, heat rejected, inlet and outlet states,
 subcooling, air temperature after each row and the flow of each inlet
 branch, and writes the summary to `Results/COND_SI.RES` unless `--no-write` is
 given (not to `SI.RES`, which `run_evap` writes: a case may hold both coils).
+
+When the flow is iterated on the subcooling and EVAP-COND's iteration leaves
+the property table (start flow too high for the coil), the exact flow search
+takes over, and the result says so. With a fixed flow, a flow beyond what the
+pressure drop allows remains an error.
 
 The condenser reads the `.dat` "next tube" table in the other direction from
 the evaporator, as EVAP-COND does: its refrigerant inlets are the tubes no

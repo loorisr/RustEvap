@@ -4,11 +4,12 @@ use rustevap::evap::air::rh_from_w;
 use rustevap::evap::coil::{evaluate_x, AirInlet};
 use rustevap::evap::core::{FastBalanceGuard, GroupModeGuard};
 use rustevap::evap::driver::{
-    run_from_coil, solve_mode2_pressures, solve_mode3_assisted, solve_mode8, solve_mode_quality, OutTarget, OutletTargets, REPORTED_TOL,
+    latent_check, run_from_coil, solve_mode2_pressures, solve_mode3_assisted, solve_mode8_assisted, solve_mode_quality, OutTarget,
+    OutletTargets, REPORTED_TOL,
 };
 use crate::common::{check_air, check_flow_sections, explain, Registry};
 use rustevap::evap::geom::{build_circuits, velocity_profile, CoilGeometry};
-use rustevap::evap::run::{solve_mode3_robust, solve_mode6_with_coil, RunResult};
+use rustevap::evap::run::{solve_mode3_robust, solve_mode6_with_coil};
 use rustevap::evap::table::Table;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -618,9 +619,6 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
     let mut messages = Vec::new();
     let mut warn = false;
 
-    // `coil`: detail already computed by the solve, when it is identical to
-    // a fresh evaluation at the converged point (mode 6).
-    let mut coil = None;
     let _fast = FastBalanceGuard::begin(req.fast);
     // Option 8 uses the group states (row wet fraction); the option 1/3
     // solvers choose their own. The guard also covers the final evaluation
@@ -653,7 +651,10 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
     } else {
         req.tsat_out_c
     };
-    let run: RunResult = match req.mode {
+    // EVAP's iteration missed its targets (options 1, 3 and 8) and the
+    // bracketed search found the point.
+    let mut by_search = false;
+    let (run, cr) = match req.mode {
         2 => {
             if !(req.p_out_kpa > 0.0) {
                 return Err("outlet pressure must be > 0".into());
@@ -670,8 +671,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                 mref_kgh,
                 req.n_sections,
             )?;
-            coil = Some(c);
-            run
+            (run, c)
         }
         4 => {
             below_air(req.tsat_out_c, "outlet Tsat")?;
@@ -687,8 +687,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                 mref_kgh,
                 req.n_sections,
             )?;
-            coil = Some(c);
-            run
+            (run, c)
         }
         5 => {
             if !(req.p_in_kpa > 0.0) {
@@ -706,12 +705,11 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                 req.x_in,
             )?;
             let run = run_from_coil(tb, &c, req.p_in_kpa, m, 1);
-            coil = Some(c);
-            run
+            (run, c)
         }
         8 => {
             below_air(req.tsat_out_c, "outlet Tsat")?;
-            let (run, c) = solve_mode8(
+            let (run, c, searched) = solve_mode8_assisted(
                 tb,
                 &geo,
                 air,
@@ -722,8 +720,8 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                 mref_kgh,
                 req.n_sections,
             )?;
-            coil = Some(c);
-            run
+            by_search = searched;
+            (run, c)
         }
         1 | 3 => {
             below_air(tsat_out_c, "outlet Tsat")?;
@@ -739,10 +737,9 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                     mref_kgh,
                     req.n_sections,
                 )?;
-                coil = Some(c);
-                run
+                (run, c)
             } else {
-                let (run, c, by_search) = solve_mode3_assisted(
+                let (run, c, searched) = solve_mode3_assisted(
                     tb,
                     &geo,
                     air,
@@ -753,11 +750,8 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                     mref_kgh,
                     req.n_sections,
                 )?;
-                if by_search {
-                    messages.push("EVAP's iteration did not converge here: point solved by bisection".into());
-                }
-                coil = Some(c);
-                run
+                by_search = searched;
+                (run, c)
             }
         }
         6 => {
@@ -771,8 +765,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                 mref_kgh,
                 req.n_sections,
             )?;
-            coil = Some(c);
-            run
+            (run, c)
         }
         7 => {
             if req.tsat_in_c >= req.air_t_c {
@@ -791,7 +784,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
             };
             let p_in = sat_p(req.tsat_in_c)?;
             let p_out = sat_p(req.tsat_out_c)?;
-            let (run, _) = solve_mode2_pressures(
+            let (run, c) = solve_mode2_pressures(
                 tb,
                 &geo,
                 air,
@@ -802,25 +795,14 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                 mref_kgh / 3600.0,
                 req.n_sections,
             )?;
-            run
+            (run, c)
         }
         m => return Err(format!("option {m} not supported (1 to 8)")),
     };
 
-    // Final evaluation at the converged point, for the complete detail.
-    let cr = match coil {
-        Some(c) => c,
-        None => evaluate_x(
-            tb,
-            &geo,
-            air,
-            air_flow_m3h,
-            run.p_in,
-            run.m_ref,
-            req.n_sections,
-            req.x_in,
-        )?,
-    };
+    if by_search {
+        messages.push("EVAP's iteration did not converge here: point solved by bisection".into());
+    }
 
     let t_sat_out = tb
         .sat_at_p(cr.p_out, false)
@@ -892,6 +874,10 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
         messages.push(
             "negative outlet air humidity on a row (model latent balance): HR and condensate not significant at this point".into(),
         );
+    }
+    if let Some((bad, m)) = latent_check(&cr) {
+        warn |= bad;
+        messages.push(m);
     }
     if c(cr.t_ref_out) > req.air_t_c - 0.3 {
         warn = true;
@@ -1479,16 +1465,17 @@ mod tests {
         }
     }
 
-    /// Targets out of reach are reported, those reached are not.
+    /// Targets out of reach are refused, those reached carry no warning (see
+    /// also `jump_at_the_target_is_reported`).
     #[test]
-    fn missed_targets_are_reported() {
-        let missed = |r: &SimResult| r.messages.iter().any(|m| m.contains("not converged"));
-        let ok = simulate_req(&request(DEFAULT_DAT, 2)).unwrap();
-        assert!(!missed(&ok), "{:?}", ok.messages);
-        let p = simulate_req(&SimRequest { p_out_kpa: 400.0, ..request(DEFAULT_DAT, 2) }).unwrap();
-        assert!(p.messages.iter().any(|m| m.contains("outlet pressure")), "{:?}", p.messages);
-        let sh = simulate_req(&SimRequest { sh_k: 20.0, ..request(DEFAULT_DAT, 8) }).unwrap();
-        assert!(sh.messages.iter().any(|m| m.contains("minimum superheat")), "{:?}", sh.messages);
+    fn targets_reached_or_refused() {
+        for p_out in [1000.0, 400.0] {
+            let r = simulate_req(&SimRequest { p_out_kpa: p_out, ..request(DEFAULT_DAT, 2) }).unwrap();
+            assert!(!r.messages.iter().any(|m| m.contains("not converged")), "{:?}", r.messages);
+            assert!((r.p_out_kpa - p_out).abs() < 0.5 && (r.x_out - 0.95).abs() < 0.005, "P {} x {}", r.p_out_kpa, r.x_out);
+        }
+        let e = simulate_req(&SimRequest { sh_k: 20.0, ..request(DEFAULT_DAT, 8) }).err().expect("warmer than the air");
+        assert!(e.contains("above the air temperature"), "{e}");
     }
 
     /// The web API must give the case driver's results (`run_evap`) for
@@ -1854,11 +1841,83 @@ mod review_fixes {
         // Same search when it is asked for, without the message.
         let s = point("robust");
         assert_eq!(s.q_total_w, r.q_total_w);
-        assert!(s.messages.is_empty(), "{:?}", s.messages);
+        assert!(!s.messages.iter().any(|m| m.contains("bisection")), "{:?}", s.messages);
     }
 
     /// A superheat that would take the refrigerant above the air
     /// temperature is refused at once.
+    /// Request on a sample coil of EVAP-COND, with another fluid than R32.
+    fn sample_req(coil: &str, fluid: &str, extra: serde_json::Value) -> SimRequest {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let table = |f: &str| std::fs::read_to_string(format!("{root}/../data/fluids/{f}.evp"));
+        load_fluid(fluid, &table(fluid).unwrap(), table(&format!("{fluid}.low")).ok().as_deref()).unwrap();
+        let dat = std::fs::read_to_string(format!("{root}/../{coil}")).unwrap();
+        SimRequest { coil: serde_json::from_str(&parse_dat(&dat).unwrap()).unwrap(), fluid: fluid.into(), ..req(extra) }
+    }
+
+    /// Options 2 and 4 used to run away to 1000 t/h on these points.
+    #[test]
+    fn quality_targets_hold_a_sensible_flow() {
+        let r = simulate_req(&sample_req("examples/evap-cond/HX/EVAP1n.dat", "R134a", serde_json::json!({
+            "mode": 2, "air_flow_m3h": 1582.2, "air_t_c": -8.33, "air_rh_pct": 75.5, "p_out_kpa": 143.09, "x_out_target": 0.983,
+            "x_in": 0.163, "mref_kgh": 59.59, "htc": 2, "n_sections": 1}))).unwrap();
+        assert!((r.p_out_kpa - 143.09).abs() < 0.5 && (r.x_out - 0.983).abs() < 0.005, "P {} x {}", r.p_out_kpa, r.x_out);
+        assert!((r.m_ref_kgh - 56.1).abs() < 1.0, "m {}", r.m_ref_kgh);
+        // Too wet an outlet for the pressure drop of this coil.
+        let e = simulate_req(&sample_req("examples/evap-cond/HX/EVAP5n.dat", "R152a", serde_json::json!({
+            "mode": 4, "air_flow_m3h": 1526.2, "air_t_c": -0.64, "air_rh_pct": 24.5, "tsat_out_c": -17.61, "x_out_target": 0.723,
+            "x_in": 0.287, "mref_kgh": 77.73, "n_sections": 1}))).err().expect("no solution");
+        assert!(e.contains("no solution") && e.contains("quality"), "{e}");
+    }
+
+    /// The coil calculation jumps past the target: the closest state comes
+    /// back with a warning.
+    #[test]
+    fn jump_at_the_target_is_reported() {
+        let r = simulate_req(&sample_req("examples/evap-cond/HX/EVAPtut.dat", "R134a", serde_json::json!({
+            "mode": 4, "air_flow_m3h": 1073.8, "air_t_c": 6.65, "air_rh_pct": 71.7, "tsat_out_c": -2.93, "x_out_target": 0.923,
+            "x_in": 0.314, "mref_kgh": 44.55, "htc": 2, "n_sections": 1, "fast": true, "air_p_hpa": 1013.25}))).unwrap();
+        assert_eq!(r.status, "warning");
+        assert!((r.x_out - 0.923).abs() < 0.03, "x {}", r.x_out);
+        assert!(r.messages.iter().any(|m| m.contains("outlet quality") && m.contains("not converged")), "{:?}", r.messages);
+    }
+
+    /// Start flow far beyond what the pressure drop allows.
+    #[test]
+    fn option7_comes_back_from_a_high_start_flow() {
+        let point = |m: f64| {
+            let r = simulate_req(&sample_req("Coil1.DAT", "R134a", serde_json::json!({
+                "mode": 7, "air_flow_m3h": 8184.3, "air_t_c": 20.45, "air_rh_pct": 43.0, "tsat_in_c": 4.81, "tsat_out_c": 3.2,
+                "x_in": 0.239, "mref_kgh": m, "n_sections": 1}))).unwrap();
+            assert!((r.t_sat_out_c - 3.2).abs() < 0.05, "start {m}: Tsat {}", r.t_sat_out_c);
+            r.m_ref_kgh
+        };
+        let (low, high) = (point(100.0), point(826.86));
+        assert!((high / low - 1.0).abs() < 1e-3, "{low} {high}");
+    }
+
+    #[test]
+    fn option8_unconverged_point_is_solved() {
+        let r = simulate_req(&sample_req("examples/evap-cond/HX/EVAPtut.dat", "R410A", serde_json::json!({
+            "mode": 8, "air_flow_m3h": 1163.1, "air_t_c": -0.74, "air_rh_pct": 76.6, "tsat_out_c": -18.46, "sh_k": 4.11,
+            "x_in": 0.372, "mref_kgh": 64.18}))).unwrap();
+        assert_eq!(r.status, "ok", "{:?}", r.messages);
+        assert!(r.messages.iter().any(|m| m.contains("bisection")), "{:?}", r.messages);
+    }
+
+    /// Air too dry to condense: EVAP's overall balance still finds a latent
+    /// heat, negative, where the rows have none.
+    #[test]
+    fn senseless_latent_heat_is_reported() {
+        let r = simulate_req(&sample_req("Coil1.DAT", "R152a", serde_json::json!({
+            "mode": 5, "air_flow_m3h": 8124.9, "air_t_c": 6.56, "air_rh_pct": 10.0, "p_in_kpa": 297.07, "x_in": 0.327,
+            "mref_kgh": 235.0}))).unwrap();
+        assert!(r.q_lat_w < -0.05 * r.q_total_w, "{} {}", r.q_lat_w, r.q_total_w);
+        assert!(r.rows.iter().all(|w| w.ql_w == 0.0));
+        assert_eq!(r.status, "warning");
+        assert!(r.messages.iter().any(|m| m.contains("latent heat")), "{:?}", r.messages);
+    }
+
     #[test]
     fn outlet_above_the_air_is_refused() {
         let e = simulate_req(&req(serde_json::json!({"mode": 3, "air_t_c": 10.0, "tsat_out_c": 5.0, "sh_k": 8.0}))).err().unwrap();

@@ -664,46 +664,129 @@ impl Bracket {
     }
 }
 
-/// Robust variant of option 3: bracketed search on the mass flow, with the
-/// inlet pressure solved at each flow. Returns the coil detail with the run.
+/// Search on the logarithm of the flow for the root of a gap that rises with
+/// it: steps away from the start value until both signs are known, then a
+/// [`Bracket`].
+struct FlowSearch {
+    /// ln(m), m in kg/s.
+    u: f64,
+    step: f64,
+    lo: Option<(f64, f64)>,
+    hi: Option<(f64, Option<f64>)>,
+    br: Option<Bracket>,
+    /// Width (in ln m, per unit of gap left) under which a bracket whose
+    /// upper end has failed is given up: the flow limit is reached.
+    limit_width: f64,
+}
+
+impl FlowSearch {
+    fn new(m: f64, limit_width: f64) -> Self {
+        Self { u: m.max(1.0e-6).ln(), step: 0.3, lo: None, hi: None, br: None, limit_width }
+    }
+
+    fn m(&self) -> f64 {
+        self.u.exp()
+    }
+
+    /// Takes the gap at the current flow (`None`: beyond the flow limit) and
+    /// moves to the next one; false when there is nothing left to search.
+    fn advance(&mut self, y: Option<f64>) -> bool {
+        let u = self.u;
+        if let Some(b) = self.br.as_mut() {
+            match y {
+                Some(v) if v < 0.0 => b.set_lo(u, y),
+                _ => b.set_hi(u, y),
+            }
+        } else {
+            match y {
+                Some(v) if v < 0.0 => self.lo = Some((u, v)),
+                _ => self.hi = Some((u, y)),
+            }
+            if let (Some((a, ya)), Some((b, yb))) = (self.lo, self.hi) {
+                let mut n = Bracket::new(a, b);
+                n.lo.1 = Some(ya);
+                n.hi.1 = yb;
+                self.br = Some(n);
+            }
+        }
+        match self.br.as_mut() {
+            // The curve is broken there.
+            Some(b) if b.width() < 1.0e-4 => false,
+            Some(b) if b.hi.1.is_none() && b.width() < self.limit_width * b.lo.1.map_or(1.0, |y| y.abs().max(1.0)) => false,
+            Some(b) => {
+                self.u = b.next();
+                true
+            }
+            None => {
+                self.u += if self.lo.is_some() { self.step } else { -self.step };
+                self.step *= 1.5;
+                self.step <= 4.0
+            }
+        }
+    }
+}
+
+/// Outlet pressure (kPa) and outlet gap (K) up to which a state of
+/// [`search_flow`] counts as a solution: EVAP's own tolerances.
+const ACCEPT: f64 = 0.5;
+
+/// Superheat (K) of a state at temperature `t`, pressure `p` and quality `x`,
+/// continued below saturation by the quality, 50 K per unit, so that a false
+/// position has a slope to follow.
+pub(crate) fn superheat_or_wetness(table: &Table, t: f64, p: f64, x: f64) -> f64 {
+    if x >= 1.0 {
+        sat_t_p(table, p).map_or(0.0, |ts| (t - ts).max(0.0))
+    } else {
+        -50.0 * (1.0 - x)
+    }
+}
+
+/// Outlet condition of [`search_flow`], besides the outlet pressure.
+pub(crate) struct OutletGoal<'a> {
+    /// Gap to the target (K), rising with the flow: positive when the outlet
+    /// is too wet.
+    pub gap: &'a dyn Fn(&CoilResult) -> f64,
+    /// Name of the quantity, and its value against the target.
+    pub name: &'a str,
+    pub tell: &'a dyn Fn(&CoilResult) -> String,
+}
+
+/// Bracketed search on the mass flow, with the inlet pressure solved at each
+/// flow so that the outlet pressure is `p_target` (kPa). Returns the coil
+/// detail with the run.
 ///
-/// It does not follow the trajectory of EVAP ([`solve_mode3`]). At a fixed
-/// outlet pressure the superheat falls steadily with the flow (from the
-/// air / Tsat difference down to zero, within a few percent of flow on a cold
-/// coil), so a bracket always closes on the solution. The flow is limited
-/// upwards by the pressure drop: past that limit no inlet pressure gives the
-/// outlet pressure asked for, and there is no solution when the superheat is
-/// still above its target there.
+/// At a fixed outlet pressure the outlet dries steadily as the flow falls (on
+/// a cold coil the superheat goes from the air / Tsat difference down to zero
+/// within a few percent of flow), so a bracket always closes on the solution.
+/// The flow is limited upwards by the pressure drop: past that limit no inlet
+/// pressure gives the outlet pressure asked for, and there is no solution when
+/// the outlet is still too dry there.
 ///
 /// Every evaluation starts afresh (no circuit flows carried over): the
 /// function searched is the one that option 6 evaluates.
 #[allow(clippy::too_many_arguments)]
-pub fn solve_mode3_robust(
+pub(crate) fn search_flow(
     table: &Table,
     geo: &CoilGeometry,
     air_in: AirInlet,
     airflow_m3h: f64,
-    t_sat_out_c: f64,
-    sh_target: f64,
+    p_target: f64,
+    goal: &OutletGoal,
     x_in: f64,
     mref_est_kg_h: f64,
     n_sections: usize,
 ) -> Result<(RunResult, CoilResult), String> {
-    // Outlet pressure (kPa) and superheat (K) tolerances of the search. A
-    // result is accepted within EVAP's own 0.5 when the curve is broken there.
+    // Tolerances of the search. A result is accepted within `ACCEPT` when the
+    // curve is broken there.
     const TOL_P: f64 = 0.05;
-    const TOL_SH: f64 = 0.05;
-    const ACCEPT: f64 = 0.5;
+    const TOL_GAP: f64 = 0.05;
 
-    let t_sat_out = t_sat_out_c + f32c(273.15);
-    let p_target = sat_p(table, t_sat_out)?;
     // The outlet pressure of the coil calculation has small steps (a few
     // kPa) when the inlet pressure moves. A target inside a step is held
     // within this distance, good enough to know the side of the root; past
     // it the outlet pressure has collapsed.
     let step_p = (0.05 * p_target).max(ACCEPT);
     let p_max = sat_p(table, air_in.t).unwrap_or(table.pmax - 1.0);
-    check_outlet_below_air(air_in, t_sat_out_c, sh_target)?;
 
     let mut n_runs = 0usize;
     let mut last_err = None;
@@ -779,41 +862,30 @@ pub fn solve_mode3_robust(
         best.filter(|(_, r)| off(r) <= step_p)
     };
 
-    // Superheat residual, extended below saturation by the quality so that
-    // the false position has a slope to follow.
-    let sh_of = |r: &CoilResult| -> f64 {
-        if r.x_out >= 1.0 {
-            (r.t_ref_out - sat_t_p(table, r.p_out).unwrap_or(t_sat_out)).max(0.0)
-        } else {
-            0.0
-        }
-    };
-    let residual = |r: &CoilResult| if r.x_out >= 1.0 { sh_target - sh_of(r) } else { sh_target + 50.0 * (1.0 - r.x_out) };
+    let residual = goal.gap;
     // Distance to both targets, the pressure counting beyond its tolerance.
     let miss = |r: &CoilResult| residual(r).abs() + ((r.p_out - p_target).abs() - ACCEPT).max(0.0);
 
-    // Search on ln(m), increasing in the residual above.
-    let mut u = (mref_est_kg_h / 3600.0).max(1.0e-6).ln();
-    let mut br: Option<Bracket> = None;
-    let mut lo: Option<(f64, f64)> = None;
-    let mut hi: Option<(f64, Option<f64>)> = None;
-    let mut step = 0.3;
+    // The superheat loses about 1.5 K per percent of flow at most: the
+    // further it is, the sooner it is clear that the target is not between
+    // the last flow and the limit.
+    let mut search = FlowSearch::new(mref_est_kg_h / 3600.0, 2.0e-3);
     let mut p_guess = p_target + 0.3 * (p_max - p_target);
     let mut best: Option<(f64, f64, CoilResult)> = None;
     for _ in 0..60 {
-        let m = u.exp();
+        let m = search.m();
         let y = match hold_p_out(m, p_guess) {
             Some((p, r)) => {
                 p_guess = p;
                 let y = residual(&r);
                 if crate::knob_set!("RUN_TRACE") {
-                    eprintln!("robust: m={m:.6} p={p:.2} Q={:.3} pout={:.2} x={:.4} sh={:.3}", r.q_total, r.p_out, r.x_out, sh_of(&r));
+                    eprintln!("robust: m={m:.6} p={p:.2} Q={:.3} pout={:.2} x={:.4} gap={y:.3}", r.q_total, r.p_out, r.x_out);
                 }
                 let d = miss(&r);
                 if best.as_ref().is_none_or(|(_, _, b)| d < miss(b)) {
                     best = Some((m, p, r));
                 }
-                if d <= TOL_SH {
+                if d <= TOL_GAP {
                     break;
                 }
                 Some(y)
@@ -825,62 +897,28 @@ pub fn solve_mode3_robust(
                 None
             }
         };
-        if let Some(b) = br.as_mut() {
-            match y {
-                Some(v) if v < 0.0 => b.set_lo(u, y),
-                _ => b.set_hi(u, y),
-            }
-        } else {
-            match y {
-                Some(v) if v < 0.0 => lo = Some((u, v)),
-                _ => hi = Some((u, y)),
-            }
-            if let (Some((a, ya)), Some((b, yb))) = (lo, hi) {
-                let mut n = Bracket::new(a, b);
-                n.lo.1 = Some(ya);
-                n.hi.1 = yb;
-                br = Some(n);
-            }
-        }
-        match br.as_mut() {
-            // The curve is broken there.
-            Some(b) if b.width() < 1.0e-4 => break,
-            // The flow limit is reached. The superheat loses about 1.5 K per
-            // percent of flow at most: the further it is, the sooner it is
-            // clear that the target is not within the bracket.
-            Some(b) if b.hi.1.is_none() && b.width() < 2.0e-3 * b.lo.1.map_or(1.0, |y| y.abs().max(1.0)) => break,
-            Some(b) => u = b.next(),
-            None => {
-                u += if lo.is_some() { step } else { -step };
-                step *= 1.5;
-                if step > 4.0 {
-                    break;
-                }
-            }
+        if !search.advance(y) {
+            break;
         }
     }
 
     let Some((m, p_in, r)) = best else {
         return Err(last_err.unwrap_or_else(|| "no solution: the outlet pressure cannot be held at any flow".into()));
     };
-    let sh_out = sh_of(&r);
-    if (sh_out - sh_target).abs() > ACCEPT {
+    if residual(&r).abs() > ACCEPT {
         let kg_h = m * 3600.0;
-        match br {
+        let (name, tell) = (goal.name, (goal.tell)(&r));
+        match search.br {
             // The coil calculation itself jumps past the target (its passes
             // do not settle there): the closest state is returned, and the
             // caller sees how far it is.
             Some(b) if b.hi.1.is_some() => {}
             Some(_) => {
                 return Err(format!(
-                    "no solution: the pressure drop limits the flow to about {kg_h:.0} kg/h per slab, where the superheat is still {sh_out:.1} K instead of {sh_target:.1} K"
+                    "no solution: the pressure drop limits the flow to about {kg_h:.0} kg/h per slab, where the {name} is still {tell}"
                 ))
             }
-            None => {
-                return Err(format!(
-                    "no solution: superheat {sh_out:.1} K instead of {sh_target:.1} K at {kg_h:.1} kg/h per slab, the closest flow"
-                ))
-            }
+            None => return Err(format!("no solution: {name} {tell} at {kg_h:.1} kg/h per slab, the closest flow")),
         }
     }
     let run = RunResult {
@@ -890,11 +928,84 @@ pub fn solve_mode3_robust(
         t_sat_in: table.pq_flash(p_in, x_in, table.pc).map(|f| f.t).unwrap_or(0.0),
         p_out: r.p_out,
         t_out: r.t_ref_out,
-        sh_out,
+        sh_out: superheat_or_wetness(table, r.t_ref_out, r.p_out, r.x_out).max(0.0),
         x_out: r.x_out,
         n_runs,
     };
     Ok((run, r))
+}
+
+/// Robust variant of option 3 ([`search_flow`] on the superheat). It does not
+/// follow the trajectory of EVAP ([`solve_mode3`]).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_mode3_robust(
+    table: &Table,
+    geo: &CoilGeometry,
+    air_in: AirInlet,
+    airflow_m3h: f64,
+    t_sat_out_c: f64,
+    sh_target: f64,
+    x_in: f64,
+    mref_est_kg_h: f64,
+    n_sections: usize,
+) -> Result<(RunResult, CoilResult), String> {
+    let p_target = sat_p(table, t_sat_out_c + f32c(273.15))?;
+    check_outlet_below_air(air_in, t_sat_out_c, sh_target)?;
+    let sh = |r: &CoilResult| superheat_or_wetness(table, r.t_ref_out, r.p_out, r.x_out);
+    let goal = OutletGoal {
+        gap: &|r| sh_target - sh(r),
+        name: "superheat",
+        tell: &|r| format!("{:.1} K instead of {sh_target:.1} K", sh(r).max(0.0)),
+    };
+    search_flow(table, geo, air_in, airflow_m3h, p_target, &goal, x_in, mref_est_kg_h, n_sections)
+}
+
+/// Flow (kg/s) that brings the refrigerant from `p_in` to `p_out` (kPa), the
+/// coil there, and the number of evaluations. The outlet pressure falls as
+/// the flow rises, and a failed evaluation means that it fell too far.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_flow_between(
+    table: &Table,
+    geo: &CoilGeometry,
+    air_in: AirInlet,
+    airflow_m3h: f64,
+    p_in: f64,
+    p_out: f64,
+    x_in: f64,
+    m_est: f64,
+    n_sections: usize,
+) -> Result<(f64, CoilResult, usize), String> {
+    let mut search = FlowSearch::new(m_est, 0.0);
+    let mut best: Option<(f64, CoilResult)> = None;
+    let mut last_err = None;
+    let mut n_runs = 0;
+    for _ in 0..60 {
+        let m = search.m();
+        n_runs += 1;
+        let y = match evaluate_x(table, geo, air_in, airflow_m3h, p_in, m, n_sections, x_in) {
+            Ok(r) => {
+                let y = p_out - r.p_out;
+                if best.as_ref().is_none_or(|(_, b)| y.abs() < (p_out - b.p_out).abs()) {
+                    best = Some((m, r));
+                }
+                if y.abs() < 0.01 {
+                    break;
+                }
+                Some(y)
+            }
+            Err(e) => {
+                last_err = Some(e);
+                None
+            }
+        };
+        if !search.advance(y) {
+            break;
+        }
+    }
+    match best {
+        Some((m, r)) => Ok((m, r, n_runs)),
+        None => Err(last_err.unwrap_or_else(|| "no solution: no flow gives this pressure drop".into())),
+    }
 }
 
 #[cfg(test)]
