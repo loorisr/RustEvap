@@ -1303,15 +1303,45 @@ pub struct PqOut {
     pub hv: f64,
 }
 
+/// Nodes kept by a (P, quality) flash and their weights: columns below and
+/// above the quality on the lower (`la`, `ua`) and upper (`lb`, `ub`)
+/// pressure rows, starting at `r0` and `r1`.
+struct PqNodes {
+    r0: usize,
+    r1: usize,
+    la: usize,
+    lb: usize,
+    ua: usize,
+    ub: usize,
+    wqa: f64,
+    wqb: f64,
+    wp: f64,
+}
+
+impl PqNodes {
+    /// Composition component `n` at the point.
+    #[inline]
+    fn comp(&self, a: &[[f64; 6]], n: usize) -> f64 {
+        let va = a[self.la][n] + (a[self.ua][n] - a[self.la][n]) * self.wqa;
+        let vb = a[self.lb][n] + (a[self.ub][n] - a[self.lb][n]) * self.wqb;
+        va + (vb - va) * self.wp
+    }
+}
+
 impl Table {
-    /// (P, quality q) flash.
+    /// (P, quality q) flash: search of the nodes, then interpolation.
+    fn pq_flash_mole_tab(&self, p: f64, q: f64, pc: f64) -> R<PqOut> {
+        Ok(self.pq_state(q, &self.pq_nodes(p, q, pc)?))
+    }
+
+    /// Nodes of the (P, quality q) flash.
     ///
     /// For each of the two pressure rows around `p`, the columns that bracket
     /// `q` are searched, then the states found are interpolated in quality
     /// along the rows and in pressure between them. The search runs as a small
     /// state machine (`Step`) that reproduces EVAP's choice of columns next
     /// to the saturation line and to the empty cells of the table.
-    fn pq_flash_mole_tab(&self, p: f64, q: f64, pc: f64) -> R<PqOut> {
+    fn pq_nodes(&self, p: f64, q: f64, pc: f64) -> R<PqNodes> {
         let err = Err(OutOfTable("PQFLSH"));
         if !self.in_p(p) {
             note_p_out(p);
@@ -1492,6 +1522,12 @@ impl Table {
         );
         let wqa = (q - self.x[la]) / (self.x[ua] - self.x[la]);
         let wqb = (q - self.x[lb]) / (self.x[ub] - self.x[lb]);
+        Ok(PqNodes { r0: r0 as usize, r1: r1 as usize, la, lb, ua, ub, wqa, wqb, wp })
+    }
+
+    /// State of the (P, quality q) flash at the nodes `nd`.
+    fn pq_state(&self, q: f64, nd: &PqNodes) -> PqOut {
+        let &PqNodes { r0: s0, r1: s1, la, lb, ua, ub, wqa, wqb, wp } = nd;
         let lin = |a: &[f64]| -> f64 {
             let va = (a[ua] - a[la]) * wqa + a[la];
             let vb = (a[ub] - a[lb]) * wqb + a[lb];
@@ -1503,13 +1539,8 @@ impl Table {
             ..Default::default()
         };
         for n in 0..5 {
-            let f = |a: &[[f64; 6]]| {
-                let va = a[la][n] + (a[ua][n] - a[la][n]) * wqa;
-                let vb = a[lb][n] + (a[ub][n] - a[lb][n]) * wqb;
-                va + (vb - va) * wp
-            };
-            o.xl[n] = f(&self.xl);
-            o.xv[n] = f(&self.xv);
+            o.xl[n] = nd.comp(&self.xl, n);
+            o.xv[n] = nd.comp(&self.xv, n);
         }
         o.xl[5] = ((((ONE - o.xl[0]) - o.xl[1]) - o.xl[2]) - o.xl[3]) - o.xl[4];
         o.xv[5] = ((((ONE - o.xv[0]) - o.xv[1]) - o.xv[2]) - o.xv[3]) - o.xv[4];
@@ -1521,11 +1552,10 @@ impl Table {
             o.vv = va + (vb - va) * wp;
         }
         o.v = (ONE - q) * o.vl + q * o.vv;
-        let (s0, s1) = (r0 as usize, r1 as usize);
-        let (col_liq, col_vap) = (col_liq as usize, col_vap as usize);
+        let (col_liq, col_vap) = (self.nh + 1, self.nh + 2);
         o.hl = (self.h[s1 + col_liq] - self.h[s0 + col_liq]) * wp + self.h[s0 + col_liq];
         o.hv = wp * (self.h[s1 + col_vap] - self.h[s0 + col_vap]) + self.h[s0 + col_vap];
-        Ok(o)
+        o
     }
 }
 
@@ -1817,17 +1847,26 @@ impl Table {
         if self.comp_mm.is_empty() || x <= 0.0 || x >= 1.0 || crate::knob_set!("MOLE_X") || crate::knob_set!("PQ_DIRECT") {
             return self.pq_flash_mole(p, x, pc);
         }
+        let tb = self.low_at(p).unwrap_or(self);
+        // The iteration on the molar quality only needs the compositions
+        // that `mole_quality` reads; the state is interpolated once, at the end.
+        let n = (self.comp_mm.len() - 1).min(5);
         let mut q = x;
-        let mut f = self.pq_flash_mole(p, q, pc)?;
+        let mut nd = tb.pq_nodes(p, q, pc)?;
         for _ in 0..30 {
-            let qn = self.mole_quality(x, &f.xl, &f.xv);
+            let (mut xl, mut xv) = ([0.0; 6], [0.0; 6]);
+            for i in 0..n {
+                xl[i] = nd.comp(&tb.xl, i);
+                xv[i] = nd.comp(&tb.xv, i);
+            }
+            let qn = self.mole_quality(x, &xl, &xv);
             if (qn - q).abs() < 1e-10 {
                 break;
             }
             q = qn;
-            f = self.pq_flash_mole(p, q, pc)?;
+            nd = tb.pq_nodes(p, q, pc)?;
         }
-        Ok(f)
+        Ok(tb.pq_state(q, &nd))
     }
 }
 
