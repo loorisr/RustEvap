@@ -134,14 +134,51 @@ pub fn rho_tp(t: f64, p: f64, rho0: f64) -> Option<f64> {
     None
 }
 
-/// (cv, cp) in J/(mol K), formulas of REFPROP THERM.
-pub fn cvcp(t: f64, rho: f64) -> (f64, f64) {
-    cvcp_with_phi0(t, rho, phi0_20(t))
+/// The last few heat capacities, keyed by the exact (T, ρ): along a tube
+/// the pressure of a section does not change between the iterations, so the
+/// saturated phases of a pure fluid come back unchanged about every other
+/// call. Per thread; `F` identifies the fluid.
+pub(crate) struct CvcpMemo<F> {
+    slots: [Option<(F, u64, u64, (f64, f64))>; 4],
+    next: usize,
 }
 
-/// [`cvcp`] with φ⁰(2,0) at `t` already computed (it depends on T only),
-/// for callers that evaluate both phases at the same temperature.
-pub fn cvcp_with_phi0(t: f64, rho: f64, phi0_20: f64) -> (f64, f64) {
+impl<F: PartialEq + Copy> CvcpMemo<F> {
+    pub(crate) const fn new() -> Self {
+        CvcpMemo { slots: [None; 4], next: 0 }
+    }
+
+    pub(crate) fn get(&self, fluid: F, t: f64, rho: f64) -> Option<(f64, f64)> {
+        let (t, rho) = (t.to_bits(), rho.to_bits());
+        self.slots.iter().flatten().find(|s| s.2 == rho && s.1 == t && s.0 == fluid).map(|s| s.3)
+    }
+
+    pub(crate) fn put(&mut self, fluid: F, t: f64, rho: f64, v: (f64, f64)) {
+        self.slots[self.next] = Some((fluid, t.to_bits(), rho.to_bits(), v));
+        self.next = (self.next + 1) % self.slots.len();
+    }
+}
+
+thread_local! {
+    static CVCP: std::cell::RefCell<CvcpMemo<()>> = const { std::cell::RefCell::new(CvcpMemo::new()) };
+    /// Last (T, φ⁰(2,0)): the two phases of a point share their temperature.
+    static PHI0: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((f64::NAN, f64::NAN)) };
+}
+
+/// (cv, cp) in J/(mol K), formulas of REFPROP THERM.
+pub fn cvcp(t: f64, rho: f64) -> (f64, f64) {
+    if let Some(v) = CVCP.with(|m| m.borrow().get((), t, rho)) {
+        return v;
+    }
+    let (t0, p0) = PHI0.with(|c| c.get());
+    let phi0 = if t0 == t { p0 } else { phi0_20(t) };
+    PHI0.with(|c| c.set((t, phi0)));
+    let v = cvcp_with_phi0(t, rho, phi0);
+    CVCP.with(|m| m.borrow_mut().put((), t, rho, v));
+    v
+}
+
+fn cvcp_with_phi0(t: f64, rho: f64, phi0_20: f64) -> (f64, f64) {
     let f = phir(t, rho);
     let d12 = 1.0 + f.p01;
     let cv = -((phi0_20 + f.p20) * R);

@@ -341,6 +341,12 @@ struct Pair {
     dep: &'static [Term],
 }
 
+thread_local! {
+    /// Last heat capacities, keyed by the address of the (`'static`) fluid.
+    static CVCP: std::cell::RefCell<crate::evap::eos::CvcpMemo<*const Pure>> =
+        const { std::cell::RefCell::new(crate::evap::eos::CvcpMemo::new()) };
+}
+
 /// Equation of state of one table fluid at its fixed composition.
 pub struct Eos {
     comps: Vec<(&'static Pure, f64)>,
@@ -522,6 +528,18 @@ impl Eos {
 
     /// (cv, cp) [J/(mol K)] at (T, ρ [mol/L]).
     pub fn cvcp(&self, t: f64, rho: f64) -> (f64, f64) {
+        // Pure fluids only: the phases of a mixture change with the quality.
+        let [(pure, _)] = self.comps[..] else { return self.cvcp_direct(t, rho) };
+        let pure: *const Pure = pure;
+        if let Some(v) = CVCP.with(|m| m.borrow().get(pure, t, rho)) {
+            return v;
+        }
+        let v = self.cvcp_direct(t, rho);
+        CVCP.with(|m| m.borrow_mut().put(pure, t, rho, v));
+        v
+    }
+
+    fn cvcp_direct(&self, t: f64, rho: f64) -> (f64, f64) {
         let f = self.phir(t, rho);
         let cv = self.cp0(t) - R - f.p20 * R;
         let d12 = 1.0 + f.p01;
@@ -599,10 +617,30 @@ impl Eos {
     }
 }
 
+/// Equation of state of a table, once resolved by [`for_table`].
+#[derive(Clone, Default)]
+pub(crate) struct EosSlot(std::sync::OnceLock<Option<&'static Eos>>);
+
+impl std::fmt::Debug for EosSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0.get() {
+            None => "EosSlot(unresolved)",
+            Some(None) => "EosSlot(none)",
+            Some(Some(_)) => "EosSlot(resolved)",
+        })
+    }
+}
+
 /// Equation of state of the table fluid (ASHRAE reference state, as the
 /// table), `None` for R32 (dedicated module) and the fluids not ported.
-/// Cached per fluid name.
+/// Kept in the table: this is asked for at every property point, and the
+/// lookup by name takes a lock shared by all the threads.
 pub fn for_table(table: &crate::evap::table::Table) -> Option<&'static Eos> {
+    *table.eos.0.get_or_init(|| resolve(table))
+}
+
+/// [`for_table`] without the table's own slot; cached per fluid name.
+fn resolve(table: &crate::evap::table::Table) -> Option<&'static Eos> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Option<&'static Eos>>>> = OnceLock::new();
@@ -638,17 +676,19 @@ pub fn for_table(table: &crate::evap::table::Table) -> Option<&'static Eos> {
 /// Surface tension [N/m] of a pure fluid, Mulero et al. (2012, 2014):
 /// σ = Σ σ0 (1 − T/Tc)^n. `None` for mixtures and unlisted fluids.
 pub fn surface_tension(fluid: &str, t: f64) -> Option<f64> {
-    let (tc, terms): (f64, &[(f64, f64)]) = match fluid.to_ascii_uppercase().as_str() {
-        "R32" => (351.255, &[(0.07147, 1.246)]),
-        "R134A" => (374.21, &[(0.05801, 1.241)]),
-        "PROPANE" | "R290" => (369.89, &[(0.05334, 1.235), (-0.01748, 4.404)]),
-        "R125" => (339.173, &[(0.05252, 1.237)]),
-        "R22" => (369.295, &[(3.0587, 1.41809), (-2.99856, 1.42291)]),
-        "R1234YF" => (367.85, &[(0.06274, 1.394)]),
-        "R152A" => (386.411, &[(0.05808, 1.2115)]),
-        "R143A" => (345.857, &[(0.0537, 1.25)]),
-        _ => return None,
-    };
+    type Row = (&'static str, f64, &'static [(f64, f64)]);
+    const FLUIDS: [Row; 9] = [
+        ("R32", 351.255, &[(0.07147, 1.246)]),
+        ("R134A", 374.21, &[(0.05801, 1.241)]),
+        ("PROPANE", 369.89, &[(0.05334, 1.235), (-0.01748, 4.404)]),
+        ("R290", 369.89, &[(0.05334, 1.235), (-0.01748, 4.404)]),
+        ("R125", 339.173, &[(0.05252, 1.237)]),
+        ("R22", 369.295, &[(3.0587, 1.41809), (-2.99856, 1.42291)]),
+        ("R1234YF", 367.85, &[(0.06274, 1.394)]),
+        ("R152A", 386.411, &[(0.05808, 1.2115)]),
+        ("R143A", 345.857, &[(0.0537, 1.25)]),
+    ];
+    let &(_, tc, terms) = FLUIDS.iter().find(|f| fluid.eq_ignore_ascii_case(f.0))?;
     let tr = (1.0 - t / tc).max(0.0);
     Some(terms.iter().map(|&(s0, n)| s0 * tr.powf(n)).sum())
 }
@@ -659,10 +699,10 @@ pub fn surface_tension(fluid: &str, t: f64) -> Option<f64> {
 /// 0.009875 N/m in EVAP against 0.009902 (+0.27 %), where the corresponding
 /// states value is +2.6 %. `None` for unlisted mixtures.
 pub fn surface_tension_mix(fluid: &str, t: f64, xl: &[f64]) -> Option<f64> {
-    let comps: &[(&str, f64)] = match fluid.to_ascii_uppercase().as_str() {
-        "R410A" => &[("R32", 52.024), ("R125", 120.0214)],
-        _ => return None,
-    };
+    if !fluid.eq_ignore_ascii_case("R410A") {
+        return None;
+    }
+    let comps = [("R32", 52.024), ("R125", 120.0214)];
     let mass: f64 = comps.iter().zip(xl).map(|(&(_, m), &x)| x * m).sum();
     let mut s = 0.0;
     for (&(name, m), &x) in comps.iter().zip(xl) {
