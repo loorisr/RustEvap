@@ -858,7 +858,13 @@ pub fn subcool(table: &Table, g: &CondGeom, air: &CondAir, s: &SectionIn) -> Res
     let p_out = s.p_out_est;
     let n = ((s.t_in - air.t) as i64).max(1) as usize;
     let (cp0, mu0, k0, _) = liquid_at(table, s.p_in, s.t_in)?;
+    // First guess of the outlet: 5 K below the inlet as EVAP-COND, unless that
+    // leaves the table (liquid close to a cool air). The outlet lies between
+    // the inlet and the air.
     let mut t_lo = s.t_in - 5.0;
+    if liquid_at(table, p_out, t_lo).is_err() {
+        t_lo = t_lo.max(air.t).min(s.t_in);
+    }
     let mut cp_run = 0.0;
     let mut mu_run = 0.0;
     let mut k_run = 0.0;

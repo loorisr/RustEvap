@@ -53,6 +53,13 @@ Après correction : `cargo clippy --workspace --all-targets -- -D warnings` ne s
 | §4.4.4 `run_cond` | corrigé | Écrit `Results/COND_SI.RES`, sauf avec `--no-write`. Pas `SI.RES`, que `run_evap` écrirait dans le même dossier. |
 | Option 7 du web | corrigé à l'export | L'interface la présentait déjà comme une option à part ; l'export `SI.RES` aussi maintenant. Le numéro ne change pas dans l'API. |
 | §4.2 CI | corrigé | `ci.yml` : clippy, tests et compilation WASM sur toutes les branches et les PR ; `pages.yml` l'appelle avant de déployer. |
+| Options 2 et 4 (titre de sortie) | réécrit | Le Newton 2×2 propre au portage pouvait s'arrêter sur un débit absurde (1 131 t/h pour 3,7 kW). Remplacé par la recherche encadrée, dans le web et dans `run_evap`. Les points qui convergeaient bougent de 0,6 % au plus sur 205 points comparés, et de 1,2 % sur un point d'un autre tirage (56 points) où l'ancien arrêt était à 0,8 kPa de la cible. Environ 3 fois moins de calcul. |
+| Option 8 | traité dans le web | Reprise par la recherche encadrée sur la plus petite surchauffe des circuits quand les boucles d'EVAP n'aboutissent pas. `run_evap` garde le comportement d'EVAP. |
+| Option 7 du web, débit de départ trop élevé | corrigé | La sécante augmentait le débit au lieu de le baisser. Recherche encadrée quand elle n'aboutit pas : 14 échecs sur 14 résolus. |
+| Condenseur, débit de départ trop élevé | corrigé | Quand l'itération sur le sous-refroidissement sort de la table, la recherche exacte du débit prend le relais (web et `run_cond`), avec un message. Une recherche qui atteint la limite de débit avant la cible rend l'état le plus proche, avec un avertissement. |
+| Condenseur, air frais (< 17 °C environ) | corrigé | L'estimation initiale, 5 K sous la température du liquide, sortait de la table ; elle est ramenée à la température d'air. Avec le point précédent : 336 points en erreur ramenés à 112, dont 104 à débit imposé (débit hors de portée de la batterie). |
+| Chaleur latente incohérente | signalé | La formule d'EVAP est conservée. Avertissement si la part latente sort de -3 à 103 % de la puissance ; note dans le web si elle s'écarte de plus de 5 % de la somme des rangs. |
+| Onglet Sweep sur téléphone | corrigé | La grille des graphiques imposait 420 px. |
 | Non traités | — | Structures nommées pour `tubes`, taille des tables web, Git LFS, `cargo fmt`, préfixe des variables d'environnement. Comparaisons avec EVAP-COND (330 et 212 cas) à refaire : les données ne sont pas dans le dépôt. |
 
 ---

@@ -53,6 +53,9 @@ fn main() {
             println!("air rows   {:?}", c.t_air_rows.iter().map(|t| format!("{:.1}", t - 273.15)).collect::<Vec<_>>());
             println!("inlets     {:?} kg/h", c.m_inlets.iter().map(|m| format!("{:.1}", m * 3600.0)).collect::<Vec<_>>());
             println!("passes     {}", c.passes);
+            if r.searched {
+                println!("note       EVAP-COND's iteration left the property table: exact flow search used instead");
+            }
             for w in &r.warnings {
                 println!("WARNING    {w}");
             }

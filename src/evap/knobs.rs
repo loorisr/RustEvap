@@ -173,7 +173,6 @@ pub const KNOWN: &[&str] = &[
     "META",
     "MIX_ROWS",
     "MIX_TRACE",
-    "MODE24_TRACE",
     "MOLE_X",
     "MSH_TRACE",
     "M_START_FRAC",
