@@ -330,7 +330,7 @@ function exportSiRes() {
   const L = [];
   L.push(' ', '  -----------------------EVAPORATOR SIMULATION SUMMARY------------------------', ' ');
   L.push('  Coil:                                                     Number of slabs: ' + (r.n_slabs ?? 1), ' ');
-  L.push('  REFRIGERANT: ' + (state.last?.req?.fluid || 'R32') + '   (RustEvap, option ' + r.mode + ')');
+  L.push('  REFRIGERANT: ' + (state.last?.req?.fluid || 'R32') + '   (RustEvap, ' + (r.mode === 7 ? 'inlet + outlet Tsat, not an EVAP option' : 'option ' + r.mode) + ')');
   L.push('  REFRIGERANT SIDE');
   L.push(`  Refrigerant mass flow rate:        ${f(r.m_ref_kgh, 8, 1)}   [kg/h] `);
   L.push(`  HX sensible capacity:              ${f(r.q_sens_w / 1000, 10, 3)} [kW]`);

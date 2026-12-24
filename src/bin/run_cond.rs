@@ -1,14 +1,15 @@
 //! EVAP-COND condenser case driver: reads `HX/COND.opc`, `HX/cdset.txt`,
 //! `HX/COND.dat` and the refrigerant table (`TABLE/TABLE.CND`, or
-//! `data/fluids/<FLUID>.cnd`, R32 by default) and prints the summary.
+//! `data/fluids/<FLUID>.cnd`, R32 by default), prints the summary and writes
+//! it to `Results/COND_SI.RES` unless `--no-write` is given.
 //!
-//! usage: run_cond CASE_DIR [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]
+//! usage: run_cond CASE_DIR [--no-write] [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]
 //!        run_cond --psat CASE_DIR T_K   (dew pressure at T from the case table)
 //!
 //! `--air-f` chooses the plain-fin air friction correlation, `--f-adj`
 //! adjusts it: f' = f·C·(Re_Dc/1000)^N. `TUBES=1` also prints the state of
 //! every tube.
-use rustevap::cond::driver::run_case_with;
+use rustevap::cond::driver::{write_si_res, CondCase};
 use rustevap::evap::air_dp::AirDpOptions;
 
 fn main() {
@@ -25,9 +26,9 @@ fn main() {
         match tb.sat_t(t, false) { Ok(s) => println!("{:.4}", s.p), Err(e) => { eprintln!("run_cond: {e:?}"); std::process::exit(1) } }
         return;
     }
-    let dir = rustevap::cli::split_args(&args[1..], &[], &["--air-f=", "--f-adj="]).unwrap_or_else(|e| {
+    let dir = rustevap::cli::split_args(&args[1..], &["--no-write"], &["--air-f=", "--f-adj="]).unwrap_or_else(|e| {
         eprintln!("run_cond: {e}");
-        eprintln!("usage: run_cond CASE_DIR [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]");
+        eprintln!("usage: run_cond CASE_DIR [--no-write] [--air-f=auto|wang2000|graywebb1986] [--f-adj=C,N]");
         eprintln!("       run_cond --psat CASE_DIR T_K");
         std::process::exit(2);
     });
@@ -39,8 +40,9 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    match run_case_with(std::path::Path::new(dir), &air_dp) {
-        Ok(r) => {
+    let dir = std::path::Path::new(dir);
+    match CondCase::load(dir, &air_dp).and_then(|case| case.run().map(|r| (case, r))) {
+        Ok((case, r)) => {
             let c = &r.coil;
             println!("m_ref      {:.3} kg/h", r.mdot * 3600.0);
             println!("Q          {:.3} kW", c.q);
@@ -65,6 +67,12 @@ fn main() {
                 for (t, s) in c.tubes.iter().enumerate().skip(1) {
                     println!("tube {t:2} m={:.2} Pin={:.4} Tin={:.6} hin={:.3} xin={:.4} -> Pout={:.4} Tout={:.3} hout={:.3} x={:.4} q={:.6} air {:.6}->{:.6} hair={:.5} mair={:.5}",
                         s.mdot * 3600.0, s.p_in, s.t_in - 273.15, s.h_in, s.x_in, s.p_out, s.t_out - 273.15, s.h_out, s.x_out, s.q, s.t_air_in - 273.15, s.t_air_out - 273.15, s.h_air, s.m_air);
+                }
+            }
+            if !args.iter().any(|a| a == "--no-write") {
+                match write_si_res(dir, &case, &r) {
+                    Ok(p) => println!("written    {}", p.display()),
+                    Err(e) => eprintln!("run_cond: write error: {e}"),
                 }
             }
         }

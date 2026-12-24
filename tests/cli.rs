@@ -51,9 +51,29 @@ fn run_evap_outside_the_repository() {
 #[test]
 fn run_cond_outside_the_repository() {
     let case = root().join("examples/evap-cond");
-    let out = run(COND, &[case.to_str().unwrap()], &std::env::temp_dir());
+    let out = run(COND, &[case.to_str().unwrap(), "--no-write"], &std::env::temp_dir());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Q "));
+}
+
+/// The condenser summary goes to its own file: the case also holds an
+/// evaporator, whose `SI.RES` must survive.
+#[test]
+fn run_cond_writes_its_summary() {
+    let case = TmpCase::new("condres", "examples/evap-cond");
+    let dir = case.0.to_str().unwrap();
+    let res = case.0.join("Results");
+    let out = run(COND, &[dir, "--no-write"], root());
+    assert!(out.status.success() && !res.exists(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::create_dir_all(&res).unwrap();
+    std::fs::write(res.join("SI.RES"), "evaporator").unwrap();
+    let out = run(COND, &[dir], root());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(res.join("SI.RES")).unwrap(), "evaporator");
+    let txt = std::fs::read_to_string(res.join("COND_SI.RES")).unwrap();
+    for s in ["CONDENSER SIMULATION SUMMARY", "305.3 ", "23.343 ", "2794.9   2658.7"] {
+        assert!(txt.contains(s), "{s} missing in\n{txt}");
+    }
 }
 
 #[test]

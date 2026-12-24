@@ -141,14 +141,16 @@ one pair to `EVAP.dat` / `EVAP.opc` (or `COND.dat` / `COND.opc`) to run it.
 refrigerant table; otherwise `data/fluids/<FLUID>.cnd`, R32 by default):
 
 ```bash
-./target/release/run_cond examples/evap-cond
-FLUID=R410A ./target/release/run_cond examples/evap-cond
-TUBES=1 ./target/release/run_cond examples/evap-cond   # state of every tube
+./target/release/run_cond examples/evap-cond --no-write
+./target/release/run_cond my_case          # writes my_case/Results/COND_SI.RES
+FLUID=R410A ./target/release/run_cond my_case
+TUBES=1 ./target/release/run_cond my_case   # also prints the state of every tube
 ```
 
 It prints the refrigerant flow, heat rejected, inlet and outlet states,
 subcooling, air temperature after each row and the flow of each inlet
-branch.
+branch, and writes the summary to `Results/COND_SI.RES` unless `--no-write` is
+given (not to `SI.RES`, which `run_evap` writes: a case may hold both coils).
 
 The condenser reads the `.dat` "next tube" table in the other direction from
 the evaporator, as EVAP-COND does: its refrigerant inlets are the tubes no
