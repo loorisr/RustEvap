@@ -17,6 +17,7 @@
 //! same reference state as the table.
 
 use crate::evap::eos::R;
+use crate::evap::eos_iso;
 
 /// One residual term: a τ^t δ^d exp(−δ^l − τ^m), or, for a Gaussian term,
 /// a τ^t δ^d exp(η(δ−ε)² + β(τ−γ)²).
@@ -347,8 +348,16 @@ thread_local! {
         const { std::cell::RefCell::new(crate::evap::eos::CvcpMemo::new()) };
 }
 
+/// Residual terms of R32, for the dedicated module `eos`.
+pub(crate) fn r32_terms() -> &'static [Term] {
+    R32.terms
+}
+
 /// Equation of state of one table fluid at its fixed composition.
 pub struct Eos {
+    /// Unique number of this instance (a phase composition makes a new one),
+    /// the key of its isotherms.
+    id: u64,
     comps: Vec<(&'static Pure, f64)>,
     pairs: Vec<Pair>,
     tr: f64,
@@ -484,7 +493,9 @@ impl Eos {
                 vr += 2.0 * xi * xj * bv * gv * (xi + xj) / (bv * bv * xi + xj) * vab;
             }
         }
-        Eos { comps: comps.into_iter().zip(x.iter().copied()).collect(), pairs, tr, rhor: 1.0 / vr, h_ref: 0.0 }
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Eos { id, comps: comps.into_iter().zip(x.iter().copied()).collect(), pairs, tr, rhor: 1.0 / vr, h_ref: 0.0 }
     }
 
     /// Mole fractions of the constituents.
@@ -515,6 +526,20 @@ impl Eos {
         o
     }
 
+    /// Runs `f` on the isotherm `t`.
+    fn with_isotherm<T>(&self, t: f64, f: impl FnOnce(&eos_iso::Iso) -> T) -> T {
+        let comps = self.comps.iter().map(|&(p, x)| (x, p.terms));
+        let pairs = self
+            .pairs
+            .iter()
+            .map(|q| (self.comps[q.i].1 * self.comps[q.j].1 * q.kw.4, q.dep))
+            .filter(|&(w, _)| w != 0.0);
+        eos_iso::with_iso(|i| {
+            i.set(self.id, t, self.tr, self.rhor, comps.chain(pairs));
+            f(i)
+        })
+    }
+
     pub fn cp0(&self, t: f64) -> f64 {
         self.comps.iter().map(|&(p, x)| x * p.cp0.cp0_r(t)).sum::<f64>() * R
     }
@@ -529,18 +554,24 @@ impl Eos {
     /// (cv, cp) [J/(mol K)] at (T, ρ [mol/L]).
     pub fn cvcp(&self, t: f64, rho: f64) -> (f64, f64) {
         // Pure fluids only: the phases of a mixture change with the quality.
-        let [(pure, _)] = self.comps[..] else { return self.cvcp_direct(t, rho) };
+        let [(pure, _)] = self.comps[..] else { return self.cvcp_at(t, rho) };
         let pure: *const Pure = pure;
         if let Some(v) = CVCP.with(|m| m.borrow().get(pure, t, rho)) {
             return v;
         }
-        let v = self.cvcp_direct(t, rho);
+        let v = self.cvcp_at(t, rho);
         CVCP.with(|m| m.borrow_mut().put(pure, t, rho, v));
         v
     }
 
-    fn cvcp_direct(&self, t: f64, rho: f64) -> (f64, f64) {
-        let f = self.phir(t, rho);
+    /// [`cvcp`](Self::cvcp) without the memo.
+    fn cvcp_at(&self, t: f64, rho: f64) -> (f64, f64) {
+        let f = if eos_iso::direct() {
+            let f = self.phir(t, rho);
+            eos_iso::IsoDer { p01: f.p01, p02: f.p02, p11: f.p11, p20: f.p20 }
+        } else {
+            self.with_isotherm(t, |i| i.derivatives(rho))
+        };
         let cv = self.cp0(t) - R - f.p20 * R;
         let d12 = 1.0 + f.p01;
         let cp = cv + R * (d12 - f.p11).powi(2) / (d12 + f.p01 + f.p02);
@@ -586,17 +617,13 @@ impl Eos {
     /// Pressure [kPa] at (T, ρ [mol/L]).
     /// Density [mol/L] at (T, P) by Newton from `rho0`.
     pub fn rho_tp(&self, t: f64, p: f64, rho0: f64) -> Option<f64> {
-        let fd = !crate::knob_set!("RHO_TP_ANALYTIC");
+        if !eos_iso::direct() {
+            return self.with_isotherm(t, |i| i.rho_at_p(p, rho0));
+        }
         let mut r = rho0;
         for _ in 0..50 {
-            // Central difference, or analytic dP/dρ with `RHO_TP_ANALYTIC=1` (see `eos::rho_tp`).
-            let (f, d) = if fd {
-                let h = r * 1.0e-6;
-                (self.p(t, r) - p, (self.p(t, r + h) - self.p(t, r - h)) / (2.0 * h))
-            } else {
-                let ph = self.phir(t, r);
-                (r * R * t * (1.0 + ph.p01) - p, R * t * (1.0 + 2.0 * ph.p01 + ph.p02))
-            };
+            let h = r * 1.0e-6;
+            let (f, d) = (self.p(t, r) - p, (self.p(t, r + h) - self.p(t, r - h)) / (2.0 * h));
             if !(d > 0.0) {
                 return None;
             }
@@ -721,6 +748,25 @@ mod tests {
     fn r32_reference_state() {
         let eos = Eos::for_fluid("R32").unwrap();
         assert!((eos.h_ref - 11623.2676928011).abs() < 1e-3, "{}", eos.h_ref);
+    }
+
+    /// The isotherm form gives the direct sums to rounding (merged terms,
+    /// τ^m exponents, Gaussian terms, departure functions).
+    #[test]
+    fn isotherm_matches_direct_sums() {
+        for name in ["R134A", "PROPANE", "R125", "R410A"] {
+            let eos = Eos::for_fluid(name).unwrap();
+            for t in [220.0, 270.0, 320.0] {
+                for d in [0.002, 0.1, 0.4, 2.2, 2.9] {
+                    let rho = d * eos.rhor;
+                    let a = eos.phir(t, rho);
+                    let b = eos.with_isotherm(t, |i| i.derivatives(rho));
+                    for (a, b) in [(a.p01, b.p01), (a.p02, b.p02), (a.p11, b.p11), (a.p20, b.p20)] {
+                        assert!((a - b).abs() < 2e-12 * a.abs().max(1.0), "{name} T {t} rho {rho}: {a} {b}");
+                    }
+                }
+            }
+        }
     }
 
     /// The generic form reproduces the dedicated R32 module.

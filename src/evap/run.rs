@@ -410,7 +410,9 @@ pub fn solve_mode3(
 
             p_before_step = Some(p_in);
             let p_new = sec3.update(p_in, d_p, 0.25 * d_p.abs(), p_floor, p_max, 0.5);
-            p_in = p_new.clamp(p_floor + 0.25, p_max - 0.25);
+            // Not `clamp`, which panics when the bounds cross (saturation
+            // pressure at the air temperature below the floor).
+            p_in = p_new.min(p_max - 0.25).max(p_floor + 0.25);
         }
         // External mass flow update (secant on superheat).
         // Enthalpies of the last run, as EVAP.

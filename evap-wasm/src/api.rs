@@ -1655,9 +1655,13 @@ mod tests {
     }
 
     /// Option 3 below 100 kPa of inlet pressure (R134a, outlet Tsat
-    /// -34 °C): EVAP's 100 kPa floor on P_in used to stop the solver at
-    /// -26.7 °C with zero superheat. Further down (-42 °C) the point is out
-    /// of reach and the error names the fluid table and the pressure.
+    /// -33 °C): EVAP's 100 kPa floor on P_in used to stop the solver at
+    /// -28.1 °C with 3.2 K of superheat. Further down (-42 °C) the point is
+    /// out of reach and the error names the fluid table and the pressure.
+    ///
+    /// Not -34 °C: EVAP's iteration does not converge there, and where it
+    /// stops (superheat 4.2 to 5.9 K) depends on the last bits of the
+    /// arithmetic, hence on the platform.
     #[test]
     fn option3_below_100_kpa_r134a() {
         let fl = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/fluids/");
@@ -1691,13 +1695,12 @@ mod tests {
             air_f_c: 1.0,
             air_f_n: 0.0,
         };
-        let r = simulate_req(&mk(-34.0)).unwrap();
-        eprintln!("R134a -34 °C: Q={:.3} P_in={:.2} SH={:.2} {:?}", r.q_total_w / 1e3, r.p_in_kpa, r.sh_k, r.messages);
+        let r = simulate_req(&mk(-33.0)).unwrap();
+        eprintln!("R134a -33 °C: Q={:.3} P_in={:.2} SH={:.2} {:?}", r.q_total_w / 1e3, r.p_in_kpa, r.sh_k, r.messages);
         assert!(r.p_in_kpa < 100.0, "P_in={}", r.p_in_kpa);
-        // Within the solver's acceptance band (±0.5 K on the solver's own
-        // superheat, 5.65 K reported here), and the requested Tsat reached.
-        assert!((r.sh_k - 5.0).abs() < 0.7, "SH={}", r.sh_k);
-        assert!(r.messages.iter().all(|m| !m.contains("outlet Tsat")), "{:?}", r.messages);
+        // Within the solver's acceptance band, the requested Tsat reached.
+        assert!((r.sh_k - 5.0).abs() < 0.5, "SH={}", r.sh_k);
+        assert!(r.messages.is_empty(), "{:?}", r.messages);
         let e = simulate_req(&mk(-42.0)).err().expect("-42 °C has no solution");
         eprintln!("{e}");
         assert!(e.contains("left the property table (R134a_floor_test") && e.contains("kPa"), "{e}");
