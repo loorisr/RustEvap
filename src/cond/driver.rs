@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cond::coil::{evaluate, CoilIn, CoilOut};
+use crate::cond::coil::{air_flow_correction, evaluate, CoilIn, CoilOut};
 use crate::evap::geom::CoilGeometry;
 use crate::evap::table::Table;
 
@@ -512,17 +512,104 @@ pub fn run_case(dir: &Path) -> Result<CondResult, String> {
 
 /// [`run_case`] with air-side pressure drop options.
 pub fn run_case_with(dir: &Path, air_dp: &crate::evap::air_dp::AirDpOptions) -> Result<CondResult, String> {
-    let rd = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-    let find = |f: &str| crate::evap::driver::find(dir, f);
-    let opc = parse_opc(&rd(&find("COND.opc")?)?)?;
-    let set = parse_cdset(&rd(&find("cdset.txt")?)?)?;
-    let dat = find("COND.dat")?;
-    let mut geo = CoilGeometry::parse(&rd(&dat)?)?;
-    geo.check_dimensions().map_err(|e| format!("{}: {e}", dat.display()))?;
-    geo.air_dp = *air_dp;
-    let table = Table::load(cond_table_path(dir))?;
-    crate::evap::table::reset_out_of_table();
-    run(&table, &geo, &set, &opc).map_err(|e| table.explain_error(&e))
+    CondCase::load(dir, air_dp)?.run()
+}
+
+/// Input files of a case directory.
+pub struct CondCase {
+    pub table: Table,
+    pub geo: CoilGeometry,
+    pub set: CdSet,
+    pub opc: CondOpc,
+}
+
+impl CondCase {
+    pub fn load(dir: &Path, air_dp: &crate::evap::air_dp::AirDpOptions) -> Result<Self, String> {
+        let rd = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+        let find = |f: &str| crate::evap::driver::find(dir, f);
+        let opc = parse_opc(&rd(&find("COND.opc")?)?)?;
+        let set = parse_cdset(&rd(&find("cdset.txt")?)?)?;
+        let dat = find("COND.dat")?;
+        let mut geo = CoilGeometry::parse(&rd(&dat)?)?;
+        geo.check_dimensions().map_err(|e| format!("{}: {e}", dat.display()))?;
+        geo.air_dp = *air_dp;
+        let table = Table::load(cond_table_path(dir))?;
+        Ok(CondCase { table, geo, set, opc })
+    }
+
+    pub fn run(&self) -> Result<CondResult, String> {
+        crate::evap::table::reset_out_of_table();
+        run(&self.table, &self.geo, &self.set, &self.opc).map_err(|e| self.table.explain_error(&e))
+    }
+
+    /// Summary in the layout of EVAP-COND's condenser `SI.RES`, as the web
+    /// interface exports it.
+    pub fn si_res(&self, r: &CondResult) -> String {
+        use std::fmt::Write;
+        let CondCase { table, geo, set, opc } = self;
+        let c = |t: f64| t - 273.15;
+        let coil = &r.coil;
+        let n_slabs = geo.n_slabs.max(1) as f64;
+        let fan_kw = geo.fan_power_w / 1000.0;
+        let corr = if set.airflow_adjust { air_flow_correction(opc.p_air, opc.t_air_c + 273.15) } else { 1.0 };
+        let air: String = coil.t_air_rows.iter().map(|&t| format!("{:6.1}", c(t))).collect();
+        let t_fan = c(coil.t_air_out) + fan_kw / (n_slabs * coil.m_air * 1.006);
+        let mut o = String::new();
+        // Writing to a `String` cannot fail.
+        macro_rules! line {
+            ($($t:tt)*) => { let _ = writeln!(o, $($t)*); };
+        }
+        line!("  -----------------------CONDENSER SIMULATION SUMMARY------------------------\n ");
+        line!("  Coil: COND.dat                                            Number of slabs: {}\n ", geo.n_slabs);
+        line!("  REFRIGERANT: {}   (RustEvap, option {})\n ", table.fluid, opc.mode);
+        line!("  REFRIGERANT SIDE");
+        line!("  Refrigerant mass flow rate:        {:8.1}           [kg/h]", r.mdot * 3600.0);
+        line!("  HX heating capacity:               {:10.3}           [kW]", coil.q);
+        line!("  Fan power:                         {:10.3} [kW]", fan_kw);
+        line!("  Heating capacity with fan heat:    {:10.3} [kW]", coil.q + fan_kw);
+        line!("  Inlet and outlet temperatures:     {:8.1} {:8.1}     [C]", c(r.t_in), c(coil.t_out));
+        line!("  Saturated inlet temp. and superheat:{:7.1} {:8.1}     [C]", c(r.t_sat_in), r.t_in - r.t_sat_in);
+        line!("  Sat. outlet temp. and subcooling:  {:8.1} {:8.1}     [C]", c(r.t_sat_out), r.subcooling.max(0.0));
+        line!("  Inlet and outlet pressures:        {:8.1} {:8.1}   [kPa]", r.p_in, coil.p_out);
+        line!("  Inlet and outlet qualities:        {:8.3} {:8.3}\n ", 1.0, coil.x_out);
+        line!("  AIR SIDE");
+        line!("  Air vol. flow rate (std. air):     {:8.1}        [m^3/min]", geo.airflow_m3min);
+        line!("  Air temperature distribution [C]:{air}");
+        line!("  Air temperature downstream the fan:{t_fan:6.1}   [C]");
+        line!("  Flow rate correction multiplier (temp. & pressure):{corr:7.3}");
+        match &r.air_dp {
+            Ok(d) => { line!("  Air pressure drop (not in EVAP-COND): {:8.1} [Pa]  ({})\n ", d.total, d.correlation); }
+            Err(e) => { line!("  Air pressure drop (not in EVAP-COND): not available ({e})\n "); }
+        }
+        line!("  CONDITION OF REFRIGERANT LEAVING OUTLET TUBES");
+        line!("  Tube     Quality    Temperature    Subcooling   Ref. M. Fract.");
+        line!("    #        (-)          (C)           (C)          (-)\n");
+        let m_slab = r.mdot / n_slabs;
+        for t in (1..=geo.n_tubes()).filter(|&t| geo.next[t - 1] == 0) {
+            let s = &coil.tubes[t];
+            let sc = if s.x_out <= 0.0 { r.t_sat_out - s.t_out } else { 0.0 };
+            line!("  {t:3}     {:7.3}      {:7.1}       {sc:7.1}        {:7.3}", s.x_out, c(s.t_out), s.mdot / m_slab);
+        }
+        line!(" \n  Multiplier for refrig. heat transfer coeff: {:4.2}", geo.h_ref_mult);
+        line!("  Multiplier for refrigerant pressure drop..: {:4.2}", geo.dp_ref_mult);
+        line!("  Multiplier for air-side heat trans. coeff.: {:4.2}", geo.h_air_mult);
+        for w in r.warnings.iter().cloned().chain(crate::evap::knobs::active_summary()) {
+            line!("  WARNING: {w}");
+        }
+        line!(" \n  ---------------------------------------------------------------------------");
+        o
+    }
+}
+
+/// Writes `Results/COND_SI.RES` in the case directory. Not `SI.RES`, which
+/// `run_evap` writes: a case may hold an evaporator and a condenser.
+pub fn write_si_res(dir: &Path, case: &CondCase, r: &CondResult) -> Result<PathBuf, String> {
+    let out = dir.join("Results");
+    let path = out.join("COND_SI.RES");
+    std::fs::create_dir_all(&out)
+        .and_then(|()| std::fs::write(&path, case.si_res(r)))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 #[cfg(test)]

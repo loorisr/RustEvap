@@ -40,6 +40,21 @@ Après correction : `cargo clippy --workspace --all-targets -- -D warnings` ne s
 | 4.3.3 | corrigé | Le pool web redémarre à la prochaine action de l'utilisateur au lieu de rester hors service. |
 | Non traités | — | Renumérotation de l'option 7 du web, structures nommées pour `tubes`, performance des tables web, Git LFS, `cargo fmt` (le dépôt n'est pas formaté, donc rien n'est ajouté à la CI). |
 
+## Suivi des corrections (24/12/2026)
+
+| Sujet | Statut | Ce qui a été fait |
+|---|---|---|
+| Vitesse de calcul | fait | Un point d'évaporateur est 2,5 à 3,6 fois plus rapide sur PC et 2,2 à 2,7 fois en WASM. Lecture des tables sans allocation, recherche de ligne dichotomique, équation d'état évaluée par isotherme (`eos_iso.rs`). `EOS_DIRECT=1` redonne l'ancien calcul au bit près. |
+| Solveur robuste (options 1 et 3) | réécrit | Il partait de 4 fois le débit estimé et s'arrêtait à la première sortie de table. Il encadre maintenant le débit et résout la pression d'entrée à chaque débit. Sur 232 points comparés (4 batteries, 7 fluides, dont 72 points de -40 à -29 °C) : 217 convergés, 11 sur un saut du calcul de batterie (état le plus proche, avec avertissement), 4 sans solution. L'itération EVAP en converge 191. |
+| Non-convergence de l'itération EVAP | traité dans le web | Le point est repris par le solveur robuste, et le résultat le dit. Les points convergés ne changent pas. `run_evap` garde le comportement d'EVAP : état d'arrêt et avertissement. |
+| Points sans solution | corrigé | Réponse en 1 s environ au lieu de 3 s, avec la cause : débit limité par la perte de charge, ou sortie demandée plus chaude que l'air (refus immédiat). |
+| Faux avertissement « not converged » | corrigé | L'itération s'arrête à 0,5 K de la cible, mais la batterie réévaluée pouvait afficher 0,51 K (R32, -5/+5 °C). |
+| Sensible + latent ≠ total | déjà réglé | Corrigé par `eb73307`. Écart restant mesuré sur 87 points : 0,04 % au plus (total de la dernière itération, comme EVAP), 0 avec le solveur robuste. |
+| §4.4.4 `run_cond` | corrigé | Écrit `Results/COND_SI.RES`, sauf avec `--no-write`. Pas `SI.RES`, que `run_evap` écrirait dans le même dossier. |
+| Option 7 du web | corrigé à l'export | L'interface la présentait déjà comme une option à part ; l'export `SI.RES` aussi maintenant. Le numéro ne change pas dans l'API. |
+| §4.2 CI | corrigé | `ci.yml` : clippy, tests et compilation WASM sur toutes les branches et les PR ; `pages.yml` l'appelle avant de déployer. |
+| Non traités | — | Structures nommées pour `tubes`, taille des tables web, Git LFS, `cargo fmt`, préfixe des variables d'environnement. Comparaisons avec EVAP-COND (330 et 212 cas) à refaire : les données ne sont pas dans le dépôt. |
+
 ---
 
 ## 1. Synthèse priorisée

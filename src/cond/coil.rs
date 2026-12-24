@@ -138,6 +138,12 @@ fn network(geo: &CoilGeometry) -> Result<Network, String> {
     Ok(Network { order, prev, next, inlets, outlets, branch_of })
 }
 
+/// Air flow correction of EVAP-COND for the air pressure (kPa) and
+/// temperature (K).
+pub(crate) fn air_flow_correction(p_air: f64, t_air: f64) -> f64 {
+    ((p_air / f64::from(101.325f32)) * (f64::from(299.82f32) / t_air)).abs().powf(f64::from(0.64f32))
+}
+
 /// Evaluates the coil at a given refrigerant flow.
 pub fn evaluate(table: &Table, geo: &CoilGeometry, corr: i32, inp: &CoilIn) -> Result<CoilOut, String> {
     let nt = geo.n_tubes();
@@ -145,13 +151,7 @@ pub fn evaluate(table: &Table, geo: &CoilGeometry, corr: i32, inp: &CoilIn) -> R
     let g = CondGeom::new(geo, corr);
     let air_net = geo.air_network();
     let k_prof = geo.k_profile();
-    let corr_air = if inp.airflow_adjust {
-        ((inp.p_air / f64::from(101.325f32)) * (f64::from(299.82f32) / inp.t_air))
-            .abs()
-            .powf(f64::from(0.64f32))
-    } else {
-        1.0
-    };
+    let corr_air = if inp.airflow_adjust { air_flow_correction(inp.p_air, inp.t_air) } else { 1.0 };
     // The per-tube air flows are set before the temperature/pressure
     // correction is applied; `COND_AIR_CORR=1`
     // applies it to the tube flows.
