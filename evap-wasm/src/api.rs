@@ -4,7 +4,7 @@ use rustevap::evap::air::rh_from_w;
 use rustevap::evap::coil::{evaluate_x, AirInlet};
 use rustevap::evap::core::{FastBalanceGuard, GroupModeGuard};
 use rustevap::evap::driver::{
-    run_from_coil, solve_mode2_pressures, solve_mode3_policy, solve_mode8, solve_mode_quality, OutTarget, OutletTargets,
+    run_from_coil, solve_mode2_pressures, solve_mode3_assisted, solve_mode8, solve_mode_quality, OutTarget, OutletTargets, REPORTED_TOL,
 };
 use crate::common::{check_air, check_flow_sections, explain, Registry};
 use rustevap::evap::geom::{build_circuits, velocity_profile, CoilGeometry};
@@ -622,11 +622,11 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
     // a fresh evaluation at the converged point (mode 6).
     let mut coil = None;
     let _fast = FastBalanceGuard::begin(req.fast);
-    // Option 8 and the robust option 1/3 solver use the group states (row
-    // wet fraction); the default option 1/3 solver applies the driver's group
-    // policy itself. The guard also covers the final evaluation below.
+    // Option 8 uses the group states (row wet fraction); the option 1/3
+    // solvers choose their own. The guard also covers the final evaluation
+    // below.
     let robust = req.solver == "robust";
-    let _group = (req.mode == 8 || (matches!(req.mode, 1 | 3) && robust)).then(GroupModeGuard::begin);
+    let _group = (req.mode == 8).then(GroupModeGuard::begin);
     let below_air = |t: f64, what: &str| {
         if t >= req.air_t_c {
             Err(format!("{what} must be below the air temperature"))
@@ -728,19 +728,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
         1 | 3 => {
             below_air(tsat_out_c, "outlet Tsat")?;
             if robust {
-                solve_mode3_robust(
-                    tb,
-                    &geo,
-                    air,
-                    air_flow_m3h,
-                    tsat_out_c,
-                    req.sh_k,
-                    req.x_in,
-                    mref_kgh,
-                    req.n_sections,
-                )?
-            } else {
-                let (run, c) = solve_mode3_policy(
+                let (run, c) = solve_mode3_robust(
                     tb,
                     &geo,
                     air,
@@ -751,6 +739,23 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
                     mref_kgh,
                     req.n_sections,
                 )?;
+                coil = Some(c);
+                run
+            } else {
+                let (run, c, by_search) = solve_mode3_assisted(
+                    tb,
+                    &geo,
+                    air,
+                    air_flow_m3h,
+                    tsat_out_c,
+                    req.sh_k,
+                    req.x_in,
+                    mref_kgh,
+                    req.n_sections,
+                )?;
+                if by_search {
+                    messages.push("EVAP's iteration did not converge here: point solved by bisection".into());
+                }
                 coil = Some(c);
                 run
             }
@@ -828,7 +833,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
     };
 
     if matches!(req.mode, 1 | 3) {
-        if (sh - req.sh_k).abs() > 0.5 {
+        if (run.sh_out - req.sh_k).abs() > 0.5 || (sh - req.sh_k).abs() > REPORTED_TOL {
             warn = true;
             messages.push(format!(
                 "superheat {:.2} K instead of {:.2} K (not converged)",
@@ -840,7 +845,7 @@ fn simulate_inner(req: &SimRequest, tb: &'static Table) -> Result<SimResult, Str
         // pressure that is more than 0.1 K, so the tolerance follows it.
         let tol = tb
             .sat_t(tsat_out_c + 273.15, false)
-            .and_then(|s| tb.sat_at_p(s.p + 0.6, false).map(|h| h.t - (tsat_out_c + 273.15)))
+            .and_then(|s| tb.sat_at_p(s.p + REPORTED_TOL, false).map(|h| h.t - (tsat_out_c + 273.15)))
             .map_or(0.1, |d| d.abs().max(0.1));
         if dt.abs() > tol {
             warn = true;
@@ -1695,15 +1700,18 @@ mod tests {
             air_f_c: 1.0,
             air_f_n: 0.0,
         };
-        let r = simulate_req(&mk(-33.0)).unwrap();
-        eprintln!("R134a -33 °C: Q={:.3} P_in={:.2} SH={:.2} {:?}", r.q_total_w / 1e3, r.p_in_kpa, r.sh_k, r.messages);
-        assert!(r.p_in_kpa < 100.0, "P_in={}", r.p_in_kpa);
-        // Within the solver's acceptance band, the requested Tsat reached.
-        assert!((r.sh_k - 5.0).abs() < 0.5, "SH={}", r.sh_k);
-        assert!(r.messages.is_empty(), "{:?}", r.messages);
+        for tsat in [-32.0, -33.0, -34.0] {
+            let r = simulate_req(&mk(tsat)).unwrap();
+            eprintln!("R134a {tsat} °C: Q={:.3} P_in={:.2} SH={:.2} {:?}", r.q_total_w / 1e3, r.p_in_kpa, r.sh_k, r.messages);
+            assert_eq!(r.status, "ok", "{:?}", r.messages);
+            assert!(r.p_in_kpa < 100.0, "P_in={}", r.p_in_kpa);
+            assert!((r.sh_k - 5.0).abs() < 0.6, "SH={}", r.sh_k);
+        }
+        // Too cold for this coil: the flow stays limited by the pressure
+        // drop, far from the superheat asked for.
         let e = simulate_req(&mk(-42.0)).err().expect("-42 °C has no solution");
         eprintln!("{e}");
-        assert!(e.contains("left the property table (R134a_floor_test") && e.contains("kPa"), "{e}");
+        assert!(e.contains("no solution") && e.contains("pressure drop"), "{e}");
     }
 
     /// Fast mode = `BAL_FAST=1`: single evaluation, Coil1 within 0.1 % of
@@ -1829,16 +1837,32 @@ mod review_fixes {
         assert!(r.t_ref_in_c < r.t_sat_in_c - 2.0, "T_in {}", r.t_ref_in_c);
     }
 
-    /// A solve that does not converge still reports one state: the total is
+    /// A point on which EVAP's iteration stops 20 kPa away from the outlet
+    /// pressure is solved by the bracketed search, and says so. The total is
     /// the sum of its sensible and latent parts.
     #[test]
-    fn unconverged_total_matches_its_parts() {
+    fn unconverged_point_is_solved() {
         let root = env!("CARGO_MANIFEST_DIR");
         let txt = std::fs::read_to_string(format!("{root}/../data/fluids/R407C.evp")).unwrap();
         load_fluid("R407C", &txt, None).unwrap();
-        let r = simulate_req(&req(serde_json::json!({"fluid": "R407C", "mode": 3, "air_t_c": 5.0, "air_rh_pct": 90.0, "tsat_out_c": -5.0}))).unwrap();
-        assert_eq!(r.status, "warning", "the case must stay unconverged to test this");
-        assert!((r.q_total_w - r.q_sens_w - r.q_lat_w).abs() < 0.01 * r.q_total_w, "{} {} {}", r.q_total_w, r.q_sens_w, r.q_lat_w);
+        let point = |solver: &str| simulate_req(&req(serde_json::json!({"fluid": "R407C", "mode": 3, "air_t_c": 5.0, "air_rh_pct": 90.0, "tsat_out_c": -5.0, "solver": solver}))).unwrap();
+        let r = point("evap");
+        assert_eq!(r.status, "ok", "{:?}", r.messages);
+        assert!(r.messages.iter().any(|m| m.contains("bisection")), "{:?}", r.messages);
+        assert!((r.sh_k - 5.0).abs() < 0.1 && (r.t_sat_out_c + 5.0).abs() < 0.05, "SH {} Tsat {}", r.sh_k, r.t_sat_out_c);
+        assert!((r.q_total_w - r.q_sens_w - r.q_lat_w).abs() < 1e-6 * r.q_total_w, "{} {} {}", r.q_total_w, r.q_sens_w, r.q_lat_w);
+        // Same search when it is asked for, without the message.
+        let s = point("robust");
+        assert_eq!(s.q_total_w, r.q_total_w);
+        assert!(s.messages.is_empty(), "{:?}", s.messages);
+    }
+
+    /// A superheat that would take the refrigerant above the air
+    /// temperature is refused at once.
+    #[test]
+    fn outlet_above_the_air_is_refused() {
+        let e = simulate_req(&req(serde_json::json!({"mode": 3, "air_t_c": 10.0, "tsat_out_c": 5.0, "sh_k": 8.0}))).err().unwrap();
+        assert!(e.contains("above the air temperature"), "{e}");
     }
 
     /// A superheat target below 1 K no longer fails in the table flash.

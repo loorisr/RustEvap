@@ -594,10 +594,89 @@ mod mode6_tests {
     }
 }
 
-/// Robust variant of option 3: nested bisection on (P_in, m).
+/// The refrigerant cannot leave warmer than the air that heats it. Within the
+/// 0.5 K solver tolerance on the superheat, the target is still accepted.
+pub(crate) fn check_outlet_below_air(air_in: AirInlet, t_sat_out_c: f64, sh_target: f64) -> Result<(), String> {
+    let (t_out, t_air) = (t_sat_out_c + sh_target, air_in.t - 273.15);
+    if t_out > t_air + 0.5 {
+        return Err(format!(
+            "no solution: the outlet temperature asked for (Tsat + superheat = {t_out:.1} °C) is above the air temperature ({t_air:.1} °C)"
+        ));
+    }
+    Ok(())
+}
+
+/// Bracketed root of an increasing function: negative at `lo`, positive at
+/// `hi`. A side without a value is one where only the sign is known (the
+/// evaluation failed, or was not run).
+struct Bracket {
+    lo: (f64, Option<f64>),
+    hi: (f64, Option<f64>),
+    /// Width when it was last halved, and proposals since then.
+    width: f64,
+    slow: u32,
+    last_side: i8,
+}
+
+impl Bracket {
+    fn new(lo: f64, hi: f64) -> Self {
+        Self { lo: (lo, None), hi: (hi, None), width: f64::INFINITY, slow: 0, last_side: 0 }
+    }
+
+    fn width(&self) -> f64 {
+        self.hi.0 - self.lo.0
+    }
+
+    fn set_lo(&mut self, x: f64, y: Option<f64>) {
+        self.lo = (x, y);
+        // Illinois: an end kept twice in a row loses half of its weight.
+        if self.last_side == -1 && y.is_some() {
+            self.hi.1 = self.hi.1.map(|v| 0.5 * v);
+        }
+        self.last_side = -1;
+    }
+
+    fn set_hi(&mut self, x: f64, y: Option<f64>) {
+        self.hi = (x, y);
+        if self.last_side == 1 && y.is_some() {
+            self.lo.1 = self.lo.1.map(|v| 0.5 * v);
+        }
+        self.last_side = 1;
+    }
+
+    /// Next point: false position when both ends have a value, bisection
+    /// otherwise or when the bracket shrinks too slowly.
+    fn next(&mut self) -> f64 {
+        let w = self.width();
+        if w <= 0.5 * self.width {
+            self.width = w;
+            self.slow = 0;
+        } else {
+            self.slow += 1;
+        }
+        match (self.lo.1, self.hi.1) {
+            (Some(a), Some(b)) if self.slow < 3 && b > a => {
+                let t = (-a / (b - a)).clamp(0.02, 0.98);
+                self.lo.0 + t * w
+            }
+            _ => self.lo.0 + 0.5 * w,
+        }
+    }
+}
+
+/// Robust variant of option 3: bracketed search on the mass flow, with the
+/// inlet pressure solved at each flow. Returns the coil detail with the run.
 ///
-/// Recovers the same physical solution as [`solve_mode3`] but without following its
-/// numerical trajectory.
+/// It does not follow the trajectory of EVAP ([`solve_mode3`]). At a fixed
+/// outlet pressure the superheat falls steadily with the flow (from the
+/// air / Tsat difference down to zero, within a few percent of flow on a cold
+/// coil), so a bracket always closes on the solution. The flow is limited
+/// upwards by the pressure drop: past that limit no inlet pressure gives the
+/// outlet pressure asked for, and there is no solution when the superheat is
+/// still above its target there.
+///
+/// Every evaluation starts afresh (no circuit flows carried over): the
+/// function searched is the one that option 6 evaluates.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_mode3_robust(
     table: &Table,
@@ -609,150 +688,261 @@ pub fn solve_mode3_robust(
     x_in: f64,
     mref_est_kg_h: f64,
     n_sections: usize,
-) -> Result<RunResult, String> {
-    let _flow_guard = crate::evap::core::FlowStateGuard::begin();
+) -> Result<(RunResult, CoilResult), String> {
+    // Outlet pressure (kPa) and superheat (K) tolerances of the search. A
+    // result is accepted within EVAP's own 0.5 when the curve is broken there.
+    const TOL_P: f64 = 0.05;
+    const TOL_SH: f64 = 0.05;
+    const ACCEPT: f64 = 0.5;
+
     let t_sat_out = t_sat_out_c + f32c(273.15);
     let p_target = sat_p(table, t_sat_out)?;
+    // The outlet pressure of the coil calculation has small steps (a few
+    // kPa) when the inlet pressure moves. A target inside a step is held
+    // within this distance, good enough to know the side of the root; past
+    // it the outlet pressure has collapsed.
+    let step_p = (0.05 * p_target).max(ACCEPT);
     let p_max = sat_p(table, air_in.t).unwrap_or(table.pmax - 1.0);
-    let n_circ = geo.circuits.len().max(1) as f64;
+    check_outlet_below_air(air_in, t_sat_out_c, sh_target)?;
 
-    let m_est = (mref_est_kg_h / 3600.0) / n_circ;
-    let mut m_lo = 1.0e-6;
-    let mut m_hi = (m_est * 4.0).max(1.0e-4);
-
-    let eval = |m: f64, p: f64| -> Result<(f64, f64, f64, f64), String> {
-        let r = evaluate_x(
-            table,
-            geo,
-            air_in,
-            airflow_m3h,
-            p,
-            m * n_circ,
-            n_sections,
-            x_in,
-        )?;
-        let t_sat = sat_t_p(table, r.p_out).unwrap_or(t_sat_out);
-        let sh = if r.x_out >= 1.0 {
-            (r.t_ref_out - t_sat).max(0.0)
-        } else {
-            0.0
-        };
-        Ok((r.q_total, r.p_out, r.t_ref_out, sh))
-    };
-
-    // Search for an upper mass flow bound such that SH < target.
-    for _ in 0..8 {
-        let (_, _, _, sh) = eval(m_hi, p_max)?;
-        if sh < sh_target {
-            break;
-        }
-        m_hi *= 2.0;
-    }
-
-    let mut last = (0.0, p_target, t_sat_out, 0.0, 0.0, p_target);
-    // On limiting cases (dryout in the last tube), SH(m, p)
-    // has a cliff finer than the bisection resolution:
-    // the bisection can then alternate between two states on either side
-    // (case id2, "warning" on the EVAP side: 4.88 K / 7.54 K). We keep the
-    // best state seen (|SH − target|, then |P_out − target}) instead of the
-    // last one, so as not to return an oscillation.
-    let mut best = last;
-    let mut best_score = f64::INFINITY;
-    for _outer in 0..25 {
-        let m = 0.5 * (m_lo + m_hi);
-        let mut p_lo = p_target;
-        let mut p_hi = p_max;
-        let mut r = (0.0, p_target, t_sat_out, 0.0);
-        for _ in 0..20 {
-            let p = 0.5 * (p_lo + p_hi);
-            r = eval(m, p)?;
-            if r.1 < p_target {
-                p_lo = p;
+    let mut n_runs = 0usize;
+    let mut last_err = None;
+    // Inlet pressure that holds the outlet pressure at a given flow, and the
+    // coil there; `None` when the flow is beyond what the pressure drop
+    // allows (no inlet pressure does).
+    //
+    // Outlet pressure against inlet pressure, at a fixed flow: it rises, and
+    // faster than the inlet pressure. Close to the flow limit it only exists
+    // in a window of inlet pressures: below, the gas runs out of pressure;
+    // above, the wetter refrigerant does.
+    let mut hold_p_out = |m: f64, p_guess: f64| -> Option<(f64, CoilResult)> {
+        let mut br = Bracket::new(p_target, p_max);
+        let mut best: Option<(f64, CoilResult)> = None;
+        let off = |r: &CoilResult| (r.p_out - p_target).abs();
+        let mut p = p_guess.min(p_max).max(p_target);
+        let mut scan = 0.015 * p;
+        for _ in 0..40 {
+            n_runs += 1;
+            let d = match evaluate_x(table, geo, air_in, airflow_m3h, p, m, n_sections, x_in) {
+                Ok(r) => {
+                    let d = r.p_out - p_target;
+                    if d.abs() <= TOL_P {
+                        return Some((p, r));
+                    }
+                    if best.as_ref().is_none_or(|(_, b)| off(&r) < off(b)) {
+                        best = Some((p, r));
+                    }
+                    Some(d)
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    None
+                }
+            };
+            let above = match d {
+                Some(d) => d > 0.0,
+                None => br.lo.1.is_some() && br.hi.1.is_none(),
+            };
+            if above {
+                br.set_hi(p, d);
             } else {
-                p_hi = p;
+                br.set_lo(p, d);
             }
-            if (r.1 - p_target).abs() < 0.05 {
+            // An outlet pressure far above the target next to a run that
+            // falls short of it: a jump, not a slope.
+            let jump = br.hi.1.is_some_and(|d| br.width() < 0.02 * d);
+            if jump || br.width() < 1.0e-3 {
                 break;
             }
+            let mid = 0.5 * (br.lo.0 + br.hi.0);
+            p = match (br.lo.1, br.hi.1) {
+                (Some(_), Some(_)) => br.next(),
+                (Some(d), None) => {
+                    let next = br.lo.0 - 1.1 * d;
+                    if next < br.hi.0 {
+                        next
+                    } else if br.hi.0 == p_max && br.lo.0 < p_max {
+                        p_max
+                    } else {
+                        mid
+                    }
+                }
+                (None, Some(d)) => (br.hi.0 - 1.1 * d).max(mid),
+                // Nothing but failures so far: scan upwards.
+                (None, None) => {
+                    let next = p + scan;
+                    scan *= 1.7;
+                    next.min(p_max)
+                }
+            };
         }
-        let p_in = 0.5 * (p_lo + p_hi);
-        if crate::knob_set!("RUN_TRACE") {
-            eprintln!(
-                "robust: m={m:.6} p={p_in:.1} Q={:.3} pout={:.1} sh={:.3}",
-                r.0, r.1, r.3
-            );
-        }
-        last = (m, p_in, r.2, r.3, r.0, r.1);
-        let score = ((r.3 - sh_target) / 0.5).powi(2) + ((r.1 - p_target) / 0.5).powi(2);
-        if score < best_score {
-            best_score = score;
-            best = last;
-        }
-        if (r.3 - sh_target).abs() < 0.05 {
-            best = last;
-            break;
-        }
-        if r.3 > sh_target {
-            m_lo = m;
+        best.filter(|(_, r)| off(r) <= step_p)
+    };
+
+    // Superheat residual, extended below saturation by the quality so that
+    // the false position has a slope to follow.
+    let sh_of = |r: &CoilResult| -> f64 {
+        if r.x_out >= 1.0 {
+            (r.t_ref_out - sat_t_p(table, r.p_out).unwrap_or(t_sat_out)).max(0.0)
         } else {
-            m_hi = m;
+            0.0
+        }
+    };
+    let residual = |r: &CoilResult| if r.x_out >= 1.0 { sh_target - sh_of(r) } else { sh_target + 50.0 * (1.0 - r.x_out) };
+    // Distance to both targets, the pressure counting beyond its tolerance.
+    let miss = |r: &CoilResult| residual(r).abs() + ((r.p_out - p_target).abs() - ACCEPT).max(0.0);
+
+    // Search on ln(m), increasing in the residual above.
+    let mut u = (mref_est_kg_h / 3600.0).max(1.0e-6).ln();
+    let mut br: Option<Bracket> = None;
+    let mut lo: Option<(f64, f64)> = None;
+    let mut hi: Option<(f64, Option<f64>)> = None;
+    let mut step = 0.3;
+    let mut p_guess = p_target + 0.3 * (p_max - p_target);
+    let mut best: Option<(f64, f64, CoilResult)> = None;
+    for _ in 0..60 {
+        let m = u.exp();
+        let y = match hold_p_out(m, p_guess) {
+            Some((p, r)) => {
+                p_guess = p;
+                let y = residual(&r);
+                if crate::knob_set!("RUN_TRACE") {
+                    eprintln!("robust: m={m:.6} p={p:.2} Q={:.3} pout={:.2} x={:.4} sh={:.3}", r.q_total, r.p_out, r.x_out, sh_of(&r));
+                }
+                let d = miss(&r);
+                if best.as_ref().is_none_or(|(_, _, b)| d < miss(b)) {
+                    best = Some((m, p, r));
+                }
+                if d <= TOL_SH {
+                    break;
+                }
+                Some(y)
+            }
+            None => {
+                if crate::knob_set!("RUN_TRACE") {
+                    eprintln!("robust: m={m:.6} beyond the flow limit");
+                }
+                None
+            }
+        };
+        if let Some(b) = br.as_mut() {
+            match y {
+                Some(v) if v < 0.0 => b.set_lo(u, y),
+                _ => b.set_hi(u, y),
+            }
+        } else {
+            match y {
+                Some(v) if v < 0.0 => lo = Some((u, v)),
+                _ => hi = Some((u, y)),
+            }
+            if let (Some((a, ya)), Some((b, yb))) = (lo, hi) {
+                let mut n = Bracket::new(a, b);
+                n.lo.1 = Some(ya);
+                n.hi.1 = yb;
+                br = Some(n);
+            }
+        }
+        match br.as_mut() {
+            // The curve is broken there.
+            Some(b) if b.width() < 1.0e-4 => break,
+            // The flow limit is reached. The superheat loses about 1.5 K per
+            // percent of flow at most: the further it is, the sooner it is
+            // clear that the target is not within the bracket.
+            Some(b) if b.hi.1.is_none() && b.width() < 2.0e-3 * b.lo.1.map_or(1.0, |y| y.abs().max(1.0)) => break,
+            Some(b) => u = b.next(),
+            None => {
+                u += if lo.is_some() { step } else { -step };
+                step *= 1.5;
+                if step > 4.0 {
+                    break;
+                }
+            }
         }
     }
-    let (m, p_in, t_out, sh_out, q, p_out) = if best_score < f64::INFINITY { best } else { last };
-    if (sh_out - sh_target).abs() > 0.5 {
-        return Err(format!(
-            "SH not converged: {sh_out:.3} K instead of {sh_target:.3}"
-        ));
+
+    let Some((m, p_in, r)) = best else {
+        return Err(last_err.unwrap_or_else(|| "no solution: the outlet pressure cannot be held at any flow".into()));
+    };
+    let sh_out = sh_of(&r);
+    if (sh_out - sh_target).abs() > ACCEPT {
+        let kg_h = m * 3600.0;
+        match br {
+            // The coil calculation itself jumps past the target (its passes
+            // do not settle there): the closest state is returned, and the
+            // caller sees how far it is.
+            Some(b) if b.hi.1.is_some() => {}
+            Some(_) => {
+                return Err(format!(
+                    "no solution: the pressure drop limits the flow to about {kg_h:.0} kg/h per slab, where the superheat is still {sh_out:.1} K instead of {sh_target:.1} K"
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "no solution: superheat {sh_out:.1} K instead of {sh_target:.1} K at {kg_h:.1} kg/h per slab, the closest flow"
+                ))
+            }
+        }
     }
-    if (p_out - p_target).abs() > 0.5 {
-        return Err(format!(
-            "pressure not converged: {p_out:.2} instead of {p_target:.2}"
-        ));
-    }
-    Ok(RunResult {
-        q_total: q,
-        m_ref: m * n_circ,
+    let run = RunResult {
+        q_total: r.q_total,
+        m_ref: m,
         p_in,
-        t_sat_in: table
-            .pq_flash(p_in, x_in, table.pc)
-            .map(|f| f.t)
-            .unwrap_or(0.0),
-        p_out,
-        t_out,
+        t_sat_in: table.pq_flash(p_in, x_in, table.pc).map(|f| f.t).unwrap_or(0.0),
+        p_out: r.p_out,
+        t_out: r.t_ref_out,
         sh_out,
-        x_out: 1.0,
-        n_runs: 25,
-    })
+        x_out: r.x_out,
+        n_runs,
+    };
+    Ok((run, r))
 }
 
 #[cfg(test)]
 mod robust_tests {
     use super::*;
 
+    fn solve(fluid: &str, coil: &str, (airflow, t_air_c, rh): (f64, f64, f64), t_sat_c: f64, m_est: f64) -> Result<RunResult, String> {
+        let tb = Table::load(format!("data/fluids/{fluid}.evp")).expect("table");
+        let geo = CoilGeometry::load(coil).expect("geom");
+        let air = AirInlet { t: t_air_c + 273.15, rh, p_kpa: 98.5 };
+        solve_mode3_robust(&tb, &geo, air, airflow, t_sat_c, 5.0, 0.2, m_est, 4).map(|r| r.0)
+    }
+
     #[test]
     fn robust_id2() {
-        let tb = Table::load("data/fluids/R32.evp").expect("table");
-        let geo = CoilGeometry::load("tests/data/warm/HX/EVAP.dat").expect("geom");
-        let r = solve_mode3_robust(
-            &tb,
-            &geo,
-            AirInlet {
-                t: 263.15,
-                rh: 0.90,
-                p_kpa: 98.5,
-            },
-            500.0,
-            -20.0,
-            5.0,
-            0.2,
-            150.0,
-            4,
-        )
-        .expect("robust");
+        let r = solve("R32", "tests/data/warm/HX/EVAP.dat", (500.0, -10.0, 0.9), -20.0, 150.0).expect("robust");
         eprintln!(
-            "Q={:.4} (1.942)  m={:.5} (0.00850)  Pin={:.1}  Pout={:.1}  dP={:.2} (1.6)  Tair_out={:.2} (-19.2)",
-            r.q_total, r.m_ref, r.p_in, r.p_out, r.p_in - r.p_out, r.t_out
+            "Q={:.4} (1.942)  m={:.5} (0.00850)  Pin={:.1}  Pout={:.1}  dP={:.2} (1.6)  Tout={:.2}",
+            r.q_total, r.m_ref, r.p_in, r.p_out, r.p_in - r.p_out, r.t_out - 273.15
         );
-        assert!(r.q_total > 0.5);
+        // The coil calculation jumps from 3.3 to 6.7 K here (EVAP warns too,
+        // at 4.9 or 7.5 K): the closest state comes back, Q hardly moves.
+        assert!((r.q_total / 1.942 - 1.0).abs() < 0.1, "Q={}", r.q_total);
+        assert!((r.sh_out - 5.0).abs() < 2.0, "SH={}", r.sh_out);
+    }
+
+    /// Cold points, close to the flow limit of the coil, where a start value
+    /// far off used to end in "left the property table".
+    #[test]
+    fn robust_does_not_depend_on_the_start_value() {
+        for (fluid, tsat, dt) in [("R134a", -33.0, 9.0), ("R1234yf", -38.0, 14.0)] {
+            let q = |m: f64| {
+                let r = solve(fluid, "Coil1.DAT", (3000.0, tsat + dt, 0.7), tsat, m).unwrap_or_else(|e| panic!("{fluid} {tsat} m={m}: {e}"));
+                assert!((r.sh_out - 5.0).abs() < 0.5, "{fluid} {tsat} m={m}: SH={}", r.sh_out);
+                r.q_total
+            };
+            let mid = q(60.0);
+            for m in [5.0, 600.0] {
+                assert!((q(m) / mid - 1.0).abs() < 0.01, "{fluid} {tsat} m={m}: {} against {mid}", q(m));
+            }
+        }
+    }
+
+    /// The flow is limited by the pressure drop before the superheat falls
+    /// to its target.
+    #[test]
+    fn robust_tells_the_flow_limit() {
+        let e = solve("R134a", "Coil1.DAT", (3000.0, -25.0, 0.7), -42.0, 50.0).unwrap_err();
+        assert!(e.contains("pressure drop limits the flow"), "{e}");
     }
 }

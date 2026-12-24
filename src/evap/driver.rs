@@ -15,7 +15,7 @@ use crate::evap::core::evaluate_x_initial;
 use crate::evap::distributor;
 use crate::evap::geom::CoilGeometry;
 use crate::evap::opc::{load_evset, load_opc, Opc};
-use crate::evap::run::{solve_mode3, solve_mode6_with_coil, RunResult, Secant};
+use crate::evap::run::{check_outlet_below_air, solve_mode3, solve_mode3_robust, solve_mode6_with_coil, RunResult, Secant};
 use crate::evap::table::{fluid_table_path, Table};
 
 
@@ -1022,24 +1022,7 @@ pub fn solve_mode3_policy(
     m_init_kg_h: f64,
     n_sections: usize,
 ) -> Result<(RunResult, CoilResult), String> {
-    let solve = |group: bool| -> Result<(RunResult, CoilResult), String> {
-        let _group = group.then(crate::evap::core::GroupModeGuard::begin);
-        let run = solve_mode3(
-            table,
-            geo,
-            air,
-            airflow,
-            tsat_out,
-            sh,
-            x_in,
-            m_init_kg_h,
-            n_sections,
-        )?;
-        let coil = evaluate_x(
-            table, geo, air, airflow, run.p_in, run.m_ref, n_sections, x_in,
-        )?;
-        Ok((run, coil))
-    };
+    let solve = |group: bool| mode3_with_coil(table, geo, air, airflow, tsat_out, sh, x_in, m_init_kg_h, n_sections, group);
     // SOLVE_TRACE=1: outcome of each solve (diagnostic).
     let solve = |group: bool| {
         // Read only when traced: `Instant::now` panics on wasm32.
@@ -1108,14 +1091,104 @@ pub fn solve_mode3_policy(
             }
         }
     }?;
-    // A solve that stops early moves the flow or the pressure after its last
-    // evaluation: its Q would not be the one of the state returned.
-    let run = if (run.q_total - coil.q_total).abs() > 0.01 * coil.q_total.abs() {
-        run_from_coil(table, &coil, run.p_in, run.m_ref, run.n_runs)
+    Ok((settled_run(table, run, &coil), coil))
+}
+
+/// [`solve_mode3`] and the coil detail at the point it returns, with the row
+/// (`group`) or the per-tube wet fraction.
+#[allow(clippy::too_many_arguments)]
+fn mode3_with_coil(
+    table: &Table,
+    geo: &CoilGeometry,
+    air: AirInlet,
+    airflow: f64,
+    tsat_out: f64,
+    sh: f64,
+    x_in: f64,
+    m_init_kg_h: f64,
+    n_sections: usize,
+    group: bool,
+) -> Result<(RunResult, CoilResult), String> {
+    let _group = group.then(crate::evap::core::GroupModeGuard::begin);
+    let run = solve_mode3(table, geo, air, airflow, tsat_out, sh, x_in, m_init_kg_h, n_sections)?;
+    let coil = evaluate_x(table, geo, air, airflow, run.p_in, run.m_ref, n_sections, x_in)?;
+    Ok((run, coil))
+}
+
+/// A solve that stops early moves the flow or the pressure after its last
+/// evaluation: its Q would not be the one of the state returned.
+fn settled_run(table: &Table, run: RunResult, coil: &CoilResult) -> RunResult {
+    if (run.q_total - coil.q_total).abs() > 0.01 * coil.q_total.abs() {
+        run_from_coil(table, coil, run.p_in, run.m_ref, run.n_runs)
     } else {
         run
+    }
+}
+
+/// Distance to the outlet pressure (kPa) and superheat (K) targets of options
+/// 1 and 3 up to which the coil state reported counts as converged. The
+/// solvers stop within 0.5 on their own last run.
+pub const REPORTED_TOL: f64 = 0.6;
+
+/// Option 1/3 for a user who wants the solution rather than EVAP's answer:
+/// EVAP's iteration ([`solve_mode3`]), then the bracketed search
+/// ([`solve_mode3_robust`]) when it ends outside its tolerances. A point on
+/// which the iteration converges is returned as is. The flag tells that the
+/// result comes from the bracketed search.
+///
+/// The case driver keeps [`solve_mode3_policy`]: EVAP reports the state its
+/// iteration stops on, and so does the port.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_mode3_assisted(
+    table: &Table,
+    geo: &CoilGeometry,
+    air: AirInlet,
+    airflow: f64,
+    tsat_out: f64,
+    sh: f64,
+    x_in: f64,
+    m_init_kg_h: f64,
+    n_sections: usize,
+) -> Result<(RunResult, CoilResult, bool), String> {
+    use crate::evap::core::{group_policy, GroupPolicy};
+    check_outlet_below_air(air, tsat_out, sh)?;
+    if !matches!(group_policy(geo), GroupPolicy::Fallback) {
+        return solve_mode3_policy(table, geo, air, airflow, tsat_out, sh, x_in, m_init_kg_h, n_sections)
+            .map(|(run, coil)| (run, coil, false));
+    }
+    let p_target = table
+        .sat_t(tsat_out + 273.15, false)
+        .map(|s| s.p)
+        .map_err(|e| format!("SAT_T(mode 3): {}", e.0))?;
+    // Distance to the targets beyond the tolerances (0.5 kPa, 0.5 K), on the
+    // last run of the solver and on the coil state reported. The latter is
+    // evaluated afresh, without the circuit flows of the previous runs, and
+    // moves a little: it gets [`REPORTED_TOL`].
+    let residual = |(r, c): &(RunResult, CoilResult)| {
+        let gap = |r: &RunResult, tol: f64| ((r.p_out - p_target).abs() - tol).max(0.0) + ((r.sh_out - sh).abs() - tol).max(0.0);
+        gap(r, 0.5).max(gap(&run_from_coil(table, c, r.p_in, r.m_ref, 1), REPORTED_TOL))
     };
-    Ok((run, coil))
+    let done = |(r, c): (RunResult, CoilResult), robust: bool| Ok((settled_run(table, r, &c), c, robust));
+    let evap = |group: bool| mode3_with_coil(table, geo, air, airflow, tsat_out, sh, x_in, m_init_kg_h, n_sections, group);
+
+    let first = match evap(false) {
+        Ok(s) if residual(&s) == 0.0 => return done(s, false),
+        other => other,
+    };
+    let robust = match solve_mode3_robust(table, geo, air, airflow, tsat_out, sh, x_in, m_init_kg_h, n_sections) {
+        Ok(s) if residual(&s) == 0.0 => return done(s, true),
+        // Neither gets anywhere: the bracketed search says why.
+        Err(e) if first.is_err() => return Err(e),
+        other => other,
+    };
+    // The group states of `solve_mode3_policy` come last: they cost a second
+    // solve and seldom converge where the bracketed search does not.
+    let (best, by_search) = [(first, false), (evap(true), false), (robust, true)]
+        .into_iter()
+        .filter_map(|(s, flag)| Some((s.ok()?, flag)))
+        .min_by(|a, b| residual(&a.0).total_cmp(&residual(&b.0)))
+        .ok_or("mode 3: no solution")?;
+    done(best, by_search)
 }
 
 pub fn solve(
